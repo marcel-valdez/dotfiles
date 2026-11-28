@@ -12,8 +12,8 @@
 #      and closed-FD TIMER_PID pager timeout enforcement
 #
 # Usage Example:
-#   bash ~/scripts/tests/test_tmux_notify.sh
-#   OS_COMPAT_UNAME_S=Darwin bash ~/scripts/tests/test_tmux_notify.sh
+#   bash ~/scripts/tests/test_tmux_simple_notification.sh
+#   OS_COMPAT_UNAME_S=Darwin bash ~/scripts/tests/test_tmux_simple_notification.sh
 # ==============================================================================
 
 set -uo pipefail
@@ -563,6 +563,10 @@ exit 0
 EOF
   chmod +x "${dir}/bin/tmux"
 
+  local fake_home="${dir}/home"
+  mkdir -p "${fake_home}/bin"
+  ln -s "${TMUX_NOTIFY}" "${fake_home}/bin/tmux-notify"
+
   local meta="${dir}/meta.txt"
   local cmd_file="${dir}/cmd.txt"
   local pane_log="${dir}/pane.log"
@@ -571,10 +575,11 @@ EOF
 
   # 1. Single-arg defaults title to JETSKI NOTIFICATION, expands >80 cols,
   #    and focuses TARGET_PANE on interactive dismissal.
-  TARGET_PANE="%15" STUB_POPUP_META="${meta}" STUB_CMD_FILE="${cmd_file}" \
-    XDG_RUNTIME_DIR="${dir}/runtime" TMPDIR="${dir}/runtime" \
+  HOME="${fake_home}" TARGET_PANE="%15" STUB_POPUP_META="${meta}" \
+    STUB_CMD_FILE="${cmd_file}" XDG_RUNTIME_DIR="${dir}/runtime" \
+    TMPDIR="${dir}/runtime" \
     PATH="${dir}/bin:${PATH}" \
-    bash "${HOME}/scripts/jetski-notify" "${long_msg}"
+    bash "${REPO_ROOT}/scripts/jetski-notify" "${long_msg}"
   assert_true "single-arg jetski-notify uses JETSKI NOTIFICATION title" \
     grep -Fq -- "-T JETSKI NOTIFICATION" "${meta}"
   assert_true "jetski-notify expands width to 160 (80% of 200)" \
@@ -583,16 +588,17 @@ EOF
   local runner_cmd
   runner_cmd="$(< "${cmd_file}")"
   rm -f "${pane_log}"
-  printf '\n' | STUB_SELECT_PANE_FILE="${pane_log}" PATH="${dir}/bin:${PATH}" \
-    eval "${runner_cmd}" >/dev/null
+  printf '\n' | HOME="${fake_home}" STUB_SELECT_PANE_FILE="${pane_log}" \
+    PATH="${dir}/bin:${PATH}" eval "${runner_cmd}" >/dev/null
   assert_true "jetski-notify dismissal selects TARGET_PANE %15" \
     grep -Fq -- "-t %15" "${pane_log}"
 
   # 2. Leading-dash title with multi-word message via `--` handoff.
-  TARGET_PANE="%16" STUB_POPUP_META="${meta}" STUB_CMD_FILE="${cmd_file}" \
-    XDG_RUNTIME_DIR="${dir}/runtime" TMPDIR="${dir}/runtime" \
+  HOME="${fake_home}" TARGET_PANE="%16" STUB_POPUP_META="${meta}" \
+    STUB_CMD_FILE="${cmd_file}" XDG_RUNTIME_DIR="${dir}/runtime" \
+    TMPDIR="${dir}/runtime" \
     PATH="${dir}/bin:${PATH}" \
-    bash "${HOME}/scripts/jetski-notify" "--CustomDashTitle" "Part1" "Part2"
+    bash "${REPO_ROOT}/scripts/jetski-notify" "--CustomDashTitle" "Part1" "Part2"
   assert_true "jetski-notify preserves leading-dash title via --" \
     grep -Fq -- "-T --CustomDashTitle" "${meta}"
 }
@@ -626,7 +632,7 @@ EOF
       USE_DESKTOP_NOTIFY=1
       notify_new "Log changed"
       wait
-    ' _ "${HOME}/scripts/monitor-tmux-pane.sh"
+    ' _ "${REPO_ROOT}/scripts/monitor-tmux-pane.sh"
   assert_eq "0" "$?" "monitor-tmux-pane.sh can be sourced without hanging"
   assert_true "monitor-tmux-pane.sh delegates popup to tmux-notify" \
     grep -Fq -- "-- tmux-monitor: LOG_WIN Log changed" "${tn_log}"

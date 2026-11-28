@@ -723,6 +723,43 @@ PYEOF
   assert_eq "0 0" "${py_out}" "popup-mode unbound key x exits 0 without archiving notification"
 }
 
+test_jetski_notify_delegates_to_v2_tmux_notify() {
+  local dir="${TEST_ROOT}/jetski_v2"
+  local fake_home="${dir}/home"
+  local db_path="${dir}/notifications.db"
+  local runtime_dir="${dir}/runtime"
+  local empty_tmux="${dir}/empty_tmux"
+  mkdir -p "${fake_home}/bin" "${runtime_dir}" "${empty_tmux}"
+  ln -s "${REPO_ROOT}/bin/tmux-notify" "${fake_home}/bin/tmux-notify"
+
+  local rc1=0 rc2=0
+  HOME="${fake_home}" TARGET_PANE="%15" TMUX_NOTIFY_VENV="${REAL_VENV}" \
+    TMUX_NOTIFY_DB="${db_path}" TMUX_NOTIFY_CONFIG="${dir}/missing.toml" \
+    TMUX_NOTIFY_RUNTIME_DIR="${runtime_dir}" TMUX_TMPDIR="${empty_tmux}" \
+    env -u TMUX -u TMUX_PANE bash "${REPO_ROOT}/scripts/jetski-notify" "Single arg body" \
+    || rc1=$?
+  HOME="${fake_home}" TARGET_PANE="%16" TMUX_NOTIFY_VENV="${REAL_VENV}" \
+    TMUX_NOTIFY_DB="${db_path}" TMUX_NOTIFY_CONFIG="${dir}/missing.toml" \
+    TMUX_NOTIFY_RUNTIME_DIR="${runtime_dir}" TMUX_TMPDIR="${empty_tmux}" \
+    env -u TMUX -u TMUX_PANE bash "${REPO_ROOT}/scripts/jetski-notify" "--CustomDashTitle" "Part1" "Part2" \
+    || rc2=$?
+  assert_eq "0" "${rc1}" "jetski-notify single-arg delegates cleanly to v2 tmux-notify"
+  assert_eq "0" "${rc2}" "jetski-notify leading-dash title delegates cleanly to v2 tmux-notify"
+
+  local rows
+  rows="$("${REAL_VENV}/bin/python" - "${db_path}" <<'PYEOF'
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+for r in conn.execute("SELECT title, message, source_pane FROM notifications ORDER BY id ASC"):
+    print("|".join(str(x) for x in r))
+PYEOF
+)"
+  assert_true "jetski-notify single-arg persists JETSKI NOTIFICATION + %15 in v2 DB" \
+    grep -Fq -- "JETSKI NOTIFICATION|Single arg body|%15" <<< "${rows}"
+  assert_true "jetski-notify leading-dash title persists title, body, and %16 in v2 DB" \
+    grep -Fq -- "--CustomDashTitle|Part1 Part2|%16" <<< "${rows}"
+}
+
 main() {
   if ! command -v python3 >/dev/null 2>&1 || ! command -v "${TMUX_BIN}" >/dev/null 2>&1; then
     echo "FAIL: tmux and python3 are required" >&2
@@ -733,6 +770,7 @@ main() {
   test_prefix_n_toggle_and_enter_select_pane_and_history_pane
   test_status_daemon_badge_format_and_missing_venv_fallback
   test_no_tmux_server_ingest_persists_cleanly_and_popup_mode
+  test_jetski_notify_delegates_to_v2_tmux_notify
   echo "tmux-notify v2 E2E tests (${TMUX_BIN}): ${PASS_COUNT} passed, ${FAIL_COUNT} failed"
   (( PASS_COUNT > 0 && FAIL_COUNT == 0 ))
 }
