@@ -6,7 +6,7 @@ set -euo pipefail
 
 _SELF="${BASH_SOURCE[0]}"
 while [[ -L "${_SELF}" ]]; do
-  _DIR="$(cd "$(dirname "${_SELF}")" && pwd)"
+  _DIR="$(cd "$(dirname "${_SELF}")" && pwd -P)"
   _TARGET="$(readlink "${_SELF}")"
   if [[ "${_TARGET}" == /* ]]; then
     _SELF="${_TARGET}"
@@ -14,8 +14,8 @@ while [[ -L "${_SELF}" ]]; do
     _SELF="${_DIR}/${_TARGET}"
   fi
 done
-SCRIPT_DIR="$(cd "$(dirname "${_SELF}")" && pwd)"
-BASE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${_SELF}")" && pwd -P)"
+BASE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd -P)"
 
 export TMUX_NOTIFY_SELF_BIN="${SCRIPT_DIR}/tmux-notify"
 
@@ -25,8 +25,26 @@ fi
 
 VENV_PY="${TMUX_NOTIFY_VENV:-${HOME}/.local/share/tmux-notify/venv}/bin/python"
 if [[ ! -x "${VENV_PY}" ]]; then
-  echo "tmux-notify: virtualenv not found at '${VENV_PY}'; falling back to legacy popup. Run ~/scripts/setup_tmux_notify_venv.sh (or tmux-notify --setup) to enable the persistent Textual viewer." >&2
-  exec "${BASE_DIR}/scripts/tmux-simple-notification" "$@"
+  SETUP_HINT="tmux-notify: virtualenv not found at '${VENV_PY}'. Run ~/scripts/setup_tmux_notify_venv.sh (or tmux-notify --setup) to enable the persistent Textual viewer."
+  case "${1:-}" in
+    --follow|--sync-badge)
+      exit 0
+      ;;
+    --toggle|--history)
+      echo "${SETUP_HINT}" >&2
+      exec "${BASE_DIR}/scripts/tmux-simple-notification" -- \
+        "tmux-notify setup required" \
+        "Virtualenv missing at ${VENV_PY}. Run: ~/scripts/setup_tmux_notify_venv.sh (or tmux-notify --setup)"
+      ;;
+    --viewer|--list-history|--preview|--delete-ids|--delete-archived|--inline)
+      echo "${SETUP_HINT}" >&2
+      exit 1
+      ;;
+    *)
+      echo "${SETUP_HINT}" >&2
+      exec "${BASE_DIR}/scripts/tmux-simple-notification" "$@"
+      ;;
+  esac
 fi
 
 export PYTHONPATH="${BASE_DIR}/lib${PYTHONPATH:+:${PYTHONPATH}}"

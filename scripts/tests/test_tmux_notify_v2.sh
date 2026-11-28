@@ -490,6 +490,99 @@ print(m.group(1) if m else "")
     grep -Fq " Works" <<< "${fb_out}"
   assert_true "missing-venv fallback prints setup_tmux_notify_venv.sh hint on stderr" \
     grep -Fq "setup_tmux_notify_venv.sh" "${fb_err}"
+
+  # Missing-venv v2 control flags handling (tested against a stubbed legacy popup)
+  local stub_root stub_link stub_log stub_phys flag cmd_out cmd_err cmd_rc stub_dump
+  stub_root="${dir}/stub_root"
+  stub_link="${dir}/stub_link"
+  stub_log="${dir}/stub_invocations.jsonl"
+  mkdir -p "${stub_root}/bin" "${stub_root}/scripts"
+  cp "${REPO_ROOT}/bin/tmux-notify" "${stub_root}/bin/tmux-notify"
+  chmod +x "${stub_root}/bin/tmux-notify"
+  cat > "${stub_root}/scripts/tmux-simple-notification" <<'STUBEOF'
+#!/usr/bin/env bash
+python3 -c '
+import json, os, sys
+with open(os.environ["STUB_LOG"], "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({"exe": sys.argv[1], "args": sys.argv[2:]}) + "\n")
+' "$0" "$@"
+STUBEOF
+  chmod +x "${stub_root}/scripts/tmux-simple-notification"
+  ln -s "${stub_root}" "${stub_link}"
+  stub_phys="$(cd "${stub_root}" && pwd -P)"
+
+  # 1. --follow and --sync-badge exit 0 silently without invoking tmux-simple-notification
+  for flag in --follow --sync-badge; do
+    : > "${stub_log}"
+    cmd_err="${dir}/err_${flag#--}.txt"
+    cmd_rc=0
+    cmd_out="$(HOME="${fb_home}" TMUX_NOTIFY_VENV="/nonexistent/venv_missing" STUB_LOG="${stub_log}" \
+      "${stub_root}/bin/tmux-notify" "${flag}" 2>"${cmd_err}")" || cmd_rc=$?
+    assert_eq "0" "${cmd_rc}" "missing-venv ${flag} exits 0"
+    assert_eq "" "${cmd_out}" "missing-venv ${flag} produces empty stdout"
+    assert_eq "" "$(cat "${cmd_err}")" "missing-venv ${flag} produces empty stderr"
+    assert_eq "" "$(cat "${stub_log}")" "missing-venv ${flag} does not invoke tmux-simple-notification"
+  done
+
+  # 2. --toggle and --history emit setup hint to stderr and show setup-required modal
+  for flag in --toggle --history; do
+    : > "${stub_log}"
+    cmd_err="${dir}/err_${flag#--}.txt"
+    cmd_rc=0
+    HOME="${fb_home}" TMUX_NOTIFY_VENV="/nonexistent/venv_missing" STUB_LOG="${stub_log}" \
+      "${stub_root}/bin/tmux-notify" "${flag}" >/dev/null 2>"${cmd_err}" || cmd_rc=$?
+    assert_eq "0" "${cmd_rc}" "missing-venv ${flag} exits 0"
+    assert_true "missing-venv ${flag} prints setup_tmux_notify_venv.sh hint on stderr" \
+      grep -Fq "setup_tmux_notify_venv.sh" "${cmd_err}"
+    stub_dump="$(python3 -c '
+import json, sys
+lines = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+assert len(lines) == 1, f"expected 1 invocation, got {len(lines)}"
+args = lines[0]["args"]
+assert len(args) == 3 and args[0] == "--", f"unexpected args: {args}"
+assert args[1] == "tmux-notify setup required", f"unexpected title: {args[1]}"
+assert "setup_tmux_notify_venv.sh" in args[2], f"missing setup script in body: {args[2]}"
+assert sys.argv[2] not in " ".join(args), f"raw flag leaked into popup: {args}"
+print("OK")
+' "${stub_log}" "${flag}" 2>&1)" || stub_dump="FAIL:${stub_dump}"
+    assert_eq "OK" "${stub_dump}" "missing-venv ${flag} passes setup-required modal args without raw flag"
+  done
+
+  # 3. CLI/TUI-only flags exit 1 with stderr setup hint and do not invoke tmux-simple-notification
+  for flag in --viewer --list-history --preview --delete-ids --delete-archived --inline; do
+    : > "${stub_log}"
+    cmd_err="${dir}/err_${flag#--}.txt"
+    cmd_rc=0
+    HOME="${fb_home}" TMUX_NOTIFY_VENV="/nonexistent/venv_missing" STUB_LOG="${stub_log}" \
+      "${stub_root}/bin/tmux-notify" "${flag}" >/dev/null 2>"${cmd_err}" || cmd_rc=$?
+    assert_eq "1" "${cmd_rc}" "missing-venv ${flag} exits 1"
+    assert_true "missing-venv ${flag} prints setup_tmux_notify_venv.sh hint on stderr" \
+      grep -Fq "setup_tmux_notify_venv.sh" "${cmd_err}"
+    assert_eq "" "$(cat "${stub_log}")" "missing-venv ${flag} does not invoke tmux-simple-notification"
+  done
+
+  # 4. Normal ingest via symlinked parent dir resolves physical BASE_DIR (pwd -P) and forwards args
+  : > "${stub_log}"
+  cmd_err="${dir}/err_ingest.txt"
+  cmd_rc=0
+  HOME="${fb_home}" TMUX_NOTIFY_VENV="/nonexistent/venv_missing" STUB_LOG="${stub_log}" \
+    "${stub_link}/bin/tmux-notify" --select-pane %1 --session main -- Build Done >/dev/null 2>"${cmd_err}" || cmd_rc=$?
+  assert_eq "0" "${cmd_rc}" "missing-venv normal ingest exits 0"
+  assert_true "missing-venv normal ingest prints setup hint on stderr" \
+    grep -Fq "setup_tmux_notify_venv.sh" "${cmd_err}"
+  stub_dump="$(python3 -c '
+import json, sys
+lines = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+assert len(lines) == 1, f"expected 1 invocation, got {len(lines)}"
+expected_exe = sys.argv[2] + "/scripts/tmux-simple-notification"
+actual_exe = lines[0]["exe"]
+assert actual_exe == expected_exe, f"expected physical exe {expected_exe}, got {actual_exe}"
+expected_args = ["--select-pane", "%1", "--session", "main", "--", "Build", "Done"]
+actual_args = lines[0]["args"]
+assert actual_args == expected_args, f"unexpected forwarded args: {actual_args}"
+print("OK")
+' "${stub_log}" "${stub_phys}" 2>&1)" || stub_dump="FAIL:${stub_dump}"
+  assert_eq "OK" "${stub_dump}" "missing-venv normal ingest resolves pwd -P and forwards exact args"
 }
 
 test_no_tmux_server_ingest_persists_cleanly_and_popup_mode() {
