@@ -9,9 +9,15 @@
 #      --history floating pane, and archive-all auto-close
 #   4. Zero-cost status daemon badge format + missing-venv legacy fallback
 #   5. No-tmux-server SQLite ingest persistence + --popup-mode any-key dismiss
+#   6. tmux <3.8 (the gMac's 3.7b): display-popup viewer reuse via SIGUSR1,
+#      Prefix + n reopen, archive-all close, and history popup when empty
+#
+# Scenarios 1-3 run on tmux 3.8+ (floating panes) and scenario 6 on older tmux,
+# so each run covers one set; point TMUX_BIN at the other tmux for the rest.
 #
 # Usage:
 #   bash scripts/tests/test_tmux_notify_v2.sh
+#   TMUX_BIN=/path/to/tmux-3.8 bash scripts/tests/test_tmux_notify_v2.sh
 # ==============================================================================
 
 set -uo pipefail
@@ -25,7 +31,13 @@ PASS_COUNT=0
 FAIL_COUNT=0
 unset TMUX TMUX_PANE
 
-TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/test_tmux_notify_v2_XXXXXX")"
+# macOS's per-user $TMPDIR (/var/folders/.../T/) is long enough to push the
+# nested tmux socket paths below past the 104-byte sun_path limit; use /tmp.
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  TEST_ROOT="$(mktemp -d "/tmp/test_tmux_notify_v2_XXXXXX")"
+else
+  TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/test_tmux_notify_v2_XXXXXX")"
+fi
 declare -a ACTIVE_SOCKS=()
 
 cleanup_suite() {
@@ -58,6 +70,16 @@ assert_true() {
     echo "FAIL: ${msg}" >&2
     FAIL_COUNT=$((FAIL_COUNT + 1))
   fi
+}
+
+# Same version regex as the ~/.tmux.conf 3.8+ %if guard and
+# tmux_ctl.is_floating_supported().
+tmux_supports_floating() {
+  local version re
+  version="$("${TMUX_BIN}" -V 2>/dev/null)"
+  version="${version#tmux }"
+  re='^(([4-9]|[1-9][0-9]+)\.|3\.([89]|[1-9][0-9]+)|next-3\.([89]|[1-9][0-9]+)|next-[4-9]|master)'
+  [[ "${version}" =~ ${re} ]]
 }
 
 make_fake_home() {
@@ -760,17 +782,131 @@ PYEOF
     grep -Fq -- "--CustomDashTitle|Part1 Part2|%16" <<< "${rows}"
 }
 
+# tmux <3.8 (the gMac ships 3.7b) shows the viewer in a display-popup. tmux
+# cannot capture popup contents, so this reads what the popup draws on the PTY
+# client. The second notify must find the live viewer through its PID file
+# (checked with `ps` on macOS, which has no /proc) and wake it with SIGUSR1
+# instead of starting another popup.
+test_pre38_popup_viewer_reuse_and_prefix_n() {
+  run_pty_scenario "popup_pre38" '
+    seen = {"text": ""}
+
+    def pty_shows(text, timeout=8.0):
+        def _pred():
+            seen["text"] += drain(0.1)
+            return text in seen["text"]
+        return wait_until(_pred, timeout=timeout)
+
+    def viewer_pids():
+        vdir = os.path.join(RT_DIR, "viewers")
+        if not os.path.isdir(vdir):
+            return []
+        return [int(f) for f in os.listdir(vdir) if f.isdigit()]
+
+    def pid_gone(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        return False
+
+    def wait_popup_closed(pids):
+        # The viewer drops its PID file before it exits, and the popup keeps the
+        # keyboard until then; wait for the process so Prefix + n reaches tmux.
+        gone = wait_until(lambda: all(pid_gone(p) for p in pids))
+        drain(0.3)
+        return gone
+
+    res1, elapsed1 = notify("AlphaTitle", "First body")
+    check("first notify exits 0", 0, res1.returncode)
+    check("first notify non-blocking <1s", True, elapsed1 < 1.0)
+    mounted = wait_until(lambda: active_viewer_pid_count() == 1, timeout=10.0)
+    check("one popup viewer registered", True, bool(mounted))
+    check("popup viewer renders AlphaTitle", True, bool(pty_shows("AlphaTitle")))
+    check("@notify_unread == 1", "1", get_opt("@notify_unread"))
+    check("no floating viewer panes on tmux <3.8", 0, len(viewer_panes()))
+
+    res2, elapsed2 = notify("BravoTitle", "Second body")
+    check("second notify exits 0", 0, res2.returncode)
+    check("second notify non-blocking <1s", True, elapsed2 < 1.0)
+    check("SIGUSR1 re-renders the live popup with BravoTitle", True, bool(pty_shows("BravoTitle")))
+    check("still exactly one popup viewer", 1, active_viewer_pid_count())
+    unread2 = wait_until(lambda: get_opt("@notify_unread") == "2")
+    check("@notify_unread == 2", True, bool(unread2))
+
+    pids = viewer_pids()
+    send_keys(b"q")
+    closed = wait_until(lambda: active_viewer_pid_count() == 0)
+    check("q hides the popup viewer", True, bool(closed and wait_popup_closed(pids)))
+
+    seen["text"] = ""
+    send_keys(b"\x01n")
+    reopened = wait_until(lambda: active_viewer_pid_count() == 1, timeout=10.0)
+    check("Prefix + n reopens the popup viewer", True, bool(reopened))
+    check("reopened popup shows the newest notification", True, bool(pty_shows("BravoTitle")))
+
+    pids = viewer_pids()
+    send_keys(b"\x1bE")
+    emptied = wait_until(lambda: active_viewer_pid_count() == 0 and get_opt("@notify_unread") == "0")
+    check("archive all closes the popup and resets the badge", True, bool(emptied and wait_popup_closed(pids)))
+
+    seen["text"] = ""
+    send_keys(b"\x01n")
+    check("Prefix + n on empty queue opens the Notification History popup", True, bool(pty_shows("Notification History")))
+    check("Prefix + n on empty queue starts 0 viewers", 0, active_viewer_pid_count())
+    send_keys(b"\x07")
+'
+}
+
+# macOS callers outside a login shell (launchd agents, GUI apps) can run with
+# launchd's PATH=/usr/bin:/bin, which misses the gMac's /usr/local/bin/tmux. A
+# stub tmux in the fake ~/bin stands in for it.
+test_macos_minimal_path_still_reaches_tmux() {
+  if [[ "$(uname -s)" != "Darwin" ]]; then
+    echo "SKIP: minimal-PATH tmux lookup check is macOS-only" >&2
+    return 0
+  fi
+  local dir fake_home tmux_log rc=0
+  dir="$(mktemp -d "${TEST_ROOT}/min_path_XXXXXX")"
+  fake_home="$(make_fake_home "${dir}")"
+  tmux_log="${dir}/tmux_calls.log"
+  cat > "${fake_home}/bin/tmux" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "${STUB_TMUX_LOG}"
+exit 1
+EOF
+  chmod +x "${fake_home}/bin/tmux"
+
+  env -u TMUX -u TMUX_PANE HOME="${fake_home}" PATH=/usr/bin:/bin \
+    STUB_TMUX_LOG="${tmux_log}" TMUX_NOTIFY_VENV="${REAL_VENV}" \
+    TMUX_NOTIFY_DB="${dir}/notifications.db" \
+    TMUX_NOTIFY_CONFIG="${dir}/missing.toml" \
+    TMUX_NOTIFY_RUNTIME_DIR="${dir}/runtime" \
+    "${fake_home}/bin/tmux-notify" "MinPath" "Body" || rc=$?
+  assert_eq "0" "${rc}" "minimal-PATH ingest exits 0"
+  assert_true "minimal-PATH ingest still finds tmux to set @notify_unread" \
+    grep -Fq "set-option -g @notify_unread 1" "${tmux_log}"
+}
+
 main() {
   if ! command -v python3 >/dev/null 2>&1 || ! command -v "${TMUX_BIN}" >/dev/null 2>&1; then
     echo "FAIL: tmux and python3 are required" >&2
     return 1
   fi
-  test_unfocused_floating_pane_above_zoom_and_single_pane_reuse
-  test_window_follow_preserves_zoom_and_zero_fork_when_closed
-  test_prefix_n_toggle_and_enter_select_pane_and_history_pane
+  if tmux_supports_floating; then
+    test_unfocused_floating_pane_above_zoom_and_single_pane_reuse
+    test_window_follow_preserves_zoom_and_zero_fork_when_closed
+    test_prefix_n_toggle_and_enter_select_pane_and_history_pane
+  else
+    echo "SKIP: floating-pane scenarios need tmux 3.8+ ($("${TMUX_BIN}" -V)); running the <3.8 popup scenario instead" >&2
+    test_pre38_popup_viewer_reuse_and_prefix_n
+  fi
   test_status_daemon_badge_format_and_missing_venv_fallback
   test_no_tmux_server_ingest_persists_cleanly_and_popup_mode
   test_jetski_notify_delegates_to_v2_tmux_notify
+  test_macos_minimal_path_still_reaches_tmux
   echo "tmux-notify v2 E2E tests (${TMUX_BIN}): ${PASS_COUNT} passed, ${FAIL_COUNT} failed"
   (( PASS_COUNT > 0 && FAIL_COUNT == 0 ))
 }

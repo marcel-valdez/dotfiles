@@ -14,10 +14,16 @@
 #   5. Floating-pane border resize bindings (Prefix + C-Arrow / C-S-Arrow),
 #      functional resize on all 4 borders, min-size clamp, tiled-pane safety,
 #      and idempotent config reload
+#   6. tmux <3.8 (the gMac's 3.7b): the %if guard skips every floating-pane
+#      binding and hook while Prefix + n / p / C-n / C-p still apply
+#
+# Scenarios 2-5 run on tmux 3.8+ and scenario 6 on older tmux, so each run
+# covers one set; point TMUX_BIN at the other tmux for the rest.
 #
 # Usage:
 #   bash scripts/tests/test_tmux_floating_keybindings.sh
 #   TMUX_CONF=/path/to/.tmux.conf bash scripts/tests/test_tmux_floating_keybindings.sh
+#   TMUX_BIN=/path/to/tmux-3.8 bash scripts/tests/test_tmux_floating_keybindings.sh
 # ==============================================================================
 
 set -uo pipefail
@@ -29,7 +35,13 @@ PASS_COUNT=0
 FAIL_COUNT=0
 unset TMUX TMUX_PANE
 
-TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/test_tmux_float_keys_XXXXXX")"
+# macOS's per-user $TMPDIR (/var/folders/.../T/) is long enough to push the
+# tmux socket paths below past the 104-byte sun_path limit; use /tmp.
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  TEST_ROOT="$(mktemp -d "/tmp/test_tmux_float_keys_XXXXXX")"
+else
+  TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/test_tmux_float_keys_XXXXXX")"
+fi
 SERVER_SOCK=""
 
 cleanup_suite() {
@@ -54,6 +66,15 @@ assert_eq() {
 
 make_fake_home() {
   mktemp -d "${TEST_ROOT}/home_XXXXXX"
+}
+
+# Same version regex as the ~/.tmux.conf 3.8+ %if guard.
+tmux_supports_floating() {
+  local version re
+  version="$("${TMUX_BIN}" -V 2>/dev/null)"
+  version="${version#tmux }"
+  re='^(([4-9]|[1-9][0-9]+)\.|3\.([89]|[1-9][0-9]+)|next-3\.([89]|[1-9][0-9]+)|next-[4-9]|master)'
+  [[ "${version}" =~ ${re} ]]
 }
 
 test_version_guard_regex() {
@@ -701,17 +722,76 @@ test_resize_min_clamp_tiled_safety_and_idempotent_reload() {
   run_driver_scenario "clamp_tiled_reload"
 }
 
+# On tmux <3.8 the version guard must skip every floating-pane binding and the
+# follow hooks, while the version-independent key slots still apply.
+prefix_binding() {
+  local prefix_keys="$1"
+  local key="$2"
+  printf '%s\n' "${prefix_keys}" \
+    | grep -E "^bind-key[[:space:]]+(-r[[:space:]]+)?-T[[:space:]]+prefix[[:space:]]+${key}[[:space:]]+" \
+    | head -n 1 || true
+}
+
+test_pre38_guard_skips_floating_bindings() {
+  local home sock prefix_keys move_keys key line src_err hook
+  home="$(make_fake_home)"
+  sock="${TEST_ROOT}/pre38.sock"
+  SERVER_SOCK="${sock}"
+  HOME="${home}" "${TMUX_BIN}" -S "${sock}" -f "${TMUX_CONF}" new-session -d -s pre38
+  prefix_keys="$(HOME="${home}" "${TMUX_BIN}" -S "${sock}" list-keys -T prefix)"
+
+  line="$(prefix_binding "${prefix_keys}" n)"
+  assert_eq "yes" "$( [[ "${line}" == *"tmux-notify --toggle"* ]] && echo yes || echo no )" \
+    "<3.8: Prefix + n runs tmux-notify --toggle"
+  assert_eq "" "$(prefix_binding "${prefix_keys}" p)" "<3.8: Prefix + p is unbound"
+  line="$(prefix_binding "${prefix_keys}" C-n)"
+  assert_eq "yes" "$( [[ "${line}" == *"select-pane -Z -t :.+"* ]] && echo yes || echo no )" \
+    "<3.8: Prefix + C-n keeps select-pane -Z -t :.+"
+  line="$(prefix_binding "${prefix_keys}" C-p)"
+  assert_eq "yes" "$( [[ "${line}" == *"select-pane -Z -t :.-"* ]] && echo yes || echo no )" \
+    "<3.8: Prefix + C-p keeps select-pane -Z -t :.-"
+
+  for key in C-Left C-Right C-Up C-Down; do
+    line="$(prefix_binding "${prefix_keys}" "${key}")"
+    assert_eq "no" "$( [[ "${line}" == *pane_floating_flag* ]] && echo yes || echo no )" \
+      "<3.8: Prefix + ${key} keeps tmux's default resize-pane"
+  done
+  for key in C-S-Left C-S-Right C-S-Up C-S-Down; do
+    assert_eq "" "$(prefix_binding "${prefix_keys}" "${key}")" "<3.8: Prefix + ${key} is not bound"
+  done
+
+  move_keys="$(HOME="${home}" "${TMUX_BIN}" -S "${sock}" list-keys -T move 2>/dev/null || true)"
+  assert_eq "no" "$( [[ "${move_keys}" == *"move-pane -L 1"* ]] && echo yes || echo no )" \
+    "<3.8: no -T move floating-pane bindings"
+  for hook in after-select-window client-session-changed; do
+    line="$(HOME="${home}" "${TMUX_BIN}" -S "${sock}" show-hooks -g "${hook}" 2>/dev/null || true)"
+    assert_eq "no" "$( [[ "${line}" == *"tmux-notify --follow"* ]] && echo yes || echo no )" \
+      "<3.8: no ${hook} follow hook"
+  done
+
+  src_err="$(HOME="${home}" "${TMUX_BIN}" -S "${sock}" source-file "${TMUX_CONF}" 2>&1 >/dev/null)"
+  assert_eq "" "${src_err}" "<3.8: re-sourcing .tmux.conf reports no errors"
+
+  HOME="${home}" "${TMUX_BIN}" -S "${sock}" kill-server 2>/dev/null || true
+  SERVER_SOCK=""
+}
+
 main() {
   if ! command -v python3 >/dev/null 2>&1 || ! command -v "${TMUX_BIN}" >/dev/null 2>&1; then
     echo "FAIL: tmux and python3 are required" >&2
     return 1
   fi
   test_version_guard_regex
-  write_driver_helper
-  test_key_slots_and_floating_move
-  test_resize_bindings_installed
-  test_floating_pane_right_bottom_and_left_top_resize
-  test_resize_min_clamp_tiled_safety_and_idempotent_reload
+  if tmux_supports_floating; then
+    write_driver_helper
+    test_key_slots_and_floating_move
+    test_resize_bindings_installed
+    test_floating_pane_right_bottom_and_left_top_resize
+    test_resize_min_clamp_tiled_safety_and_idempotent_reload
+  else
+    echo "SKIP: floating-pane move/resize scenarios need tmux 3.8+ ($("${TMUX_BIN}" -V)); running the <3.8 guard checks instead" >&2
+    test_pre38_guard_skips_floating_bindings
+  fi
   echo "tmux floating keybinding tests (${TMUX_BIN}): ${PASS_COUNT} passed, ${FAIL_COUNT} failed"
   (( PASS_COUNT > 0 && FAIL_COUNT == 0 ))
 }
