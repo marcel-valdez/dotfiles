@@ -1,0 +1,800 @@
+"""Tmux version detection, floating-pane/popup orchestration, follow, and PID signaling."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import signal
+import subprocess
+import tempfile
+from typing import Any
+
+from tmux_notify.config import NotifyConfig, resolve_dimension
+
+# Exact parity with .tmux.conf 3.8+ %if version guard.
+_FLOATING_VERSION_RE = re.compile(
+    r"^(([4-9]|[1-9][0-9]+)\.|3\.([89]|[1-9][0-9]+)|next-3\.([89]|[1-9][0-9]+)|next-[4-9]|master)"
+)
+
+_TMUX_TIMEOUT_SEC = 3.0
+_DEFAULT_CLIENT_SIZE = (80, 24)
+_VIEWER_CMDLINE_MARKER = b"tmux_notify"
+
+
+def is_floating_supported(version_str: str) -> bool:
+    """Return True iff *version_str* supports tmux 3.8+ floating panes."""
+    return bool(_FLOATING_VERSION_RE.match(version_str.strip()))
+
+
+@dataclass(slots=True)
+class ViewerUIState:
+    """Transient viewer UI state preserved across window-follow transitions."""
+
+    selected_id: int | None = None
+    paging: bool = False
+    window_expanded: bool = False
+    saved_geometry: tuple[int, int, int, int] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _CmdResult:
+    returncode: int
+    stdout: str = ""
+    stderr: str = ""
+
+
+def _normalize_result(raw: Any) -> _CmdResult:
+    if isinstance(raw, tuple):
+        rc = int(raw[0]) if len(raw) > 0 else 1
+        out = str(raw[1]) if len(raw) > 1 and raw[1] is not None else ""
+        err = str(raw[2]) if len(raw) > 2 and raw[2] is not None else ""
+        return _CmdResult(rc, out, err)
+    return _CmdResult(
+        returncode=int(getattr(raw, "returncode", 1)),
+        stdout=str(getattr(raw, "stdout", "") or ""),
+        stderr=str(getattr(raw, "stderr", "") or ""),
+    )
+
+
+def _ensure_private_dir(path: Path) -> Path:
+    existed = path.exists()
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not existed or (path.stat().st_mode & 0o777) != 0o700:
+        os.chmod(path, 0o700)
+    return path
+
+
+def _parse_int_tokens(text: str, count: int) -> tuple[int, ...] | None:
+    parts = text.strip().split()
+    if len(parts) < count:
+        return None
+    try:
+        return tuple(int(parts[i]) for i in range(count))
+    except ValueError:
+        return None
+
+
+def _is_strict_int(val: object) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+class TmuxController:
+    """Orchestrates tmux 3.8+ floating panes, <3.8 popups, badges, and viewer signals."""
+
+    def __init__(
+        self,
+        cfg: NotifyConfig,
+        tmux_bin: str = "tmux",
+        runner: Callable[[list[str]], Any] | None = None,
+    ) -> None:
+        self.cfg = cfg
+        self.tmux_bin = tmux_bin
+        self._runner = runner
+
+    def _run(self, args: Sequence[str]) -> _CmdResult:
+        cmd = [self.tmux_bin, *args]
+        try:
+            if self._runner is not None:
+                return _normalize_result(self._runner(cmd))
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=_TMUX_TIMEOUT_SEC,
+                check=False,
+            )
+            return _normalize_result(proc)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return _CmdResult(returncode=1, stdout="", stderr=str(exc))
+
+    def _run_bg(self, args: Sequence[str]) -> None:
+        """Launch a blocking tmux command (such as display-popup) without blocking CLI."""
+        if self._runner is not None:
+            self._run(args)
+            return
+        cmd = [self.tmux_bin, *args]
+        try:
+            subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+        except OSError:
+            pass
+
+    @property
+    def _viewers_dir(self) -> Path:
+        return self.cfg.runtime_dir / "viewers"
+
+    @property
+    def _ui_state_path(self) -> Path:
+        return self.cfg.runtime_dir / "viewer_state.json"
+
+    def is_server_running(self) -> bool:
+        """Return True when a tmux server is reachable."""
+        return bool(self.server_version())
+
+    def server_version(self) -> str:
+        """Return tmux server version string, or empty string if unavailable."""
+        res = self._run(["display-message", "-p", "#{version}"])
+        if res.returncode != 0:
+            return ""
+        return res.stdout.strip()
+
+    def supports_floating(self) -> bool:
+        """Return True if the running tmux server supports 3.8+ floating panes."""
+        return is_floating_supported(self.server_version())
+
+    def get_option(self, name: str) -> str:
+        """Read a global tmux user option via show-options -gqv, or '' if unset/unavailable."""
+        res = self._run(["show-options", "-gqv", name])
+        if res.returncode != 0:
+            return ""
+        return res.stdout.strip()
+
+    def get_viewer_pane_id(self) -> str | None:
+        """Return the tracked @notify_viewer_pane ID, or None if unset."""
+        val = self.get_option("@notify_viewer_pane")
+        return val or None
+
+    def sync_unread_badge(self, count: int) -> None:
+        """Sync unread notification count to tmux global option @notify_unread."""
+        if not self.cfg.behavior.show_status_badge:
+            return
+        safe_count = max(0, int(count))
+        self._run(["set-option", "-g", "@notify_unread", str(safe_count)])
+
+    def set_viewer_open(self, is_open: bool, pane_id: str | None = None) -> None:
+        """Update @notify_open and @notify_viewer_pane tmux global options."""
+        if is_open:
+            self._run(["set-option", "-g", "@notify_open", "1"])
+            if pane_id:
+                self._run(["set-option", "-g", "@notify_viewer_pane", pane_id])
+        else:
+            self._run(["set-option", "-g", "@notify_open", "0"])
+            self._run(["set-option", "-gu", "@notify_viewer_pane"])
+
+    def register_viewer_pid(self, pid: int | None = None) -> Path:
+        """Register a live viewer process PID under <runtime_dir>/viewers/<pid>."""
+        actual_pid = os.getpid() if pid is None else int(pid)
+        _ensure_private_dir(self.cfg.runtime_dir)
+        viewers_dir = _ensure_private_dir(self._viewers_dir)
+        pid_path = viewers_dir / str(actual_pid)
+        pid_path.write_text(f"{actual_pid}\n", encoding="utf-8")
+        return pid_path
+
+    def unregister_viewer_pid(self, pid: int | None = None) -> None:
+        """Remove a viewer PID file on clean shutdown."""
+        actual_pid = os.getpid() if pid is None else int(pid)
+        (self._viewers_dir / str(actual_pid)).unlink(missing_ok=True)
+
+    def signal_live_viewers(self) -> int:
+        """Send SIGUSR1 to verified live tmux_notify viewer processes and prune stale files."""
+        viewers_dir = self._viewers_dir
+        if not viewers_dir.is_dir():
+            return 0
+
+        signaled = 0
+        for entry in list(viewers_dir.iterdir()):
+            try:
+                pid = int(entry.name)
+            except ValueError:
+                entry.unlink(missing_ok=True)
+                continue
+            if pid <= 0:
+                entry.unlink(missing_ok=True)
+                continue
+
+            cmdline_path = Path(f"/proc/{pid}/cmdline")
+            try:
+                cmdline = cmdline_path.read_bytes()
+            except OSError:
+                entry.unlink(missing_ok=True)
+                continue
+
+            if _VIEWER_CMDLINE_MARKER not in cmdline:
+                entry.unlink(missing_ok=True)
+                continue
+
+            try:
+                os.kill(pid, signal.SIGUSR1)
+                signaled += 1
+            except OSError:
+                entry.unlink(missing_ok=True)
+        return signaled
+
+    def save_ui_state(self, state: ViewerUIState) -> None:
+        """Persist transient viewer UI state atomically into runtime_dir."""
+        rt_dir = _ensure_private_dir(self.cfg.runtime_dir)
+        payload = {
+            "selected_id": state.selected_id,
+            "paging": bool(state.paging),
+            "window_expanded": bool(state.window_expanded),
+            "saved_geometry": (
+                list(state.saved_geometry) if state.saved_geometry is not None else None
+            ),
+        }
+        tmp_path: Path | None = None
+        try:
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=".viewer_state_", suffix=".tmp", dir=rt_dir
+            )
+            tmp_path = Path(tmp_name)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, self._ui_state_path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+
+    def load_ui_state(self) -> ViewerUIState | None:
+        """Load transient viewer UI state, or None if missing or corrupt."""
+        path = self._ui_state_path
+        if not path.exists():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+
+        raw_id = data.get("selected_id")
+        selected_id = raw_id if _is_strict_int(raw_id) else None
+        paging = bool(data.get("paging", False))
+        window_expanded = bool(data.get("window_expanded", False))
+
+        raw_geom = data.get("saved_geometry")
+        saved_geometry: tuple[int, int, int, int] | None = None
+        if (
+            isinstance(raw_geom, list)
+            and len(raw_geom) == 4
+            and all(_is_strict_int(v) for v in raw_geom)
+        ):
+            saved_geometry = (raw_geom[0], raw_geom[1], raw_geom[2], raw_geom[3])
+
+        return ViewerUIState(
+            selected_id=selected_id,
+            paging=paging,
+            window_expanded=window_expanded,
+            saved_geometry=saved_geometry,
+        )
+
+    def clear_ui_state(self) -> None:
+        """Delete transient viewer UI state file if present."""
+        self._ui_state_path.unlink(missing_ok=True)
+
+    def _client_rows(self, fmt: str, expected_cols: int) -> list[list[str]]:
+        lc = self._run(["list-clients", "-F", f"#{{client_activity}}\t{fmt}"])
+        if lc.returncode != 0 or not lc.stdout.strip():
+            return []
+        rows: list[tuple[int, list[str]]] = []
+        for line in lc.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) < expected_cols + 1:
+                continue
+            try:
+                act = int(parts[0] or "0")
+            except ValueError:
+                act = 0
+            rows.append((act, parts[1 : 1 + expected_cols]))
+        rows.sort(key=lambda item: item[0], reverse=True)
+        return [fields for _, fields in rows]
+
+    def get_client_size(self, session: str | None = None) -> tuple[int, int]:
+        """Return active client (width, height), falling back to window size or (80, 24)."""
+        target_args = ["-t", session] if session else []
+        res = self._run(
+            ["display-message", *target_args, "-p", "#{client_width} #{client_height}"]
+        )
+        if res.returncode == 0:
+            dims = _parse_int_tokens(res.stdout, 2)
+            if dims is not None and dims[0] > 0 and dims[1] > 0:
+                return (dims[0], dims[1])
+
+        if session is None:
+            for fields in self._client_rows("#{client_width}\t#{client_height}", 2):
+                try:
+                    cw, ch = int(fields[0]), int(fields[1])
+                except ValueError:
+                    continue
+                if cw > 0 and ch > 0:
+                    return (cw, ch)
+
+        win_res = self._run(
+            ["display-message", *target_args, "-p", "#{window_width} #{window_height}"]
+        )
+        if win_res.returncode == 0:
+            dims = _parse_int_tokens(win_res.stdout, 2)
+            if dims is not None and dims[0] > 0 and dims[1] > 0:
+                return (dims[0], dims[1])
+
+        return _DEFAULT_CLIENT_SIZE
+
+    def _active_window_id(self, session: str | None = None) -> str:
+        if session:
+            res = self._run(["display-message", "-t", session, "-p", "#{window_id}"])
+            return res.stdout.strip() if res.returncode == 0 else ""
+
+        # Prefer the most recently active attached client's window over detached sessions.
+        for fields in self._client_rows("#{window_id}", 1):
+            win_id = fields[0].strip()
+            if win_id:
+                return win_id
+
+        res = self._run(["display-message", "-p", "#{window_id}"])
+        return res.stdout.strip() if res.returncode == 0 else ""
+
+    def _find_viewer_pane(
+        self,
+        *,
+        window_only: bool = False,
+        target_window: str | None = None,
+    ) -> tuple[str, str, bool] | None:
+        res = self._run(
+            [
+                "list-panes",
+                "-a",
+                "-F",
+                "#{pane_id}\t#{window_id}\t#{pane_active}\t#{window_active}\t#{@notify_viewer}",
+            ]
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+
+        matches: list[tuple[str, str, bool, bool]] = []
+        for raw_line in res.stdout.splitlines():
+            if not raw_line.strip():
+                continue
+            parts = raw_line.split("\t") if "\t" in raw_line else raw_line.split()
+            if len(parts) < 5 or parts[4].strip() != "1":
+                continue
+            pane_id = parts[0].strip()
+            win_id = parts[1].strip()
+            pane_active = parts[2].strip() == "1"
+            win_active = parts[3].strip() == "1"
+            if pane_id and win_id:
+                matches.append((pane_id, win_id, pane_active, win_active))
+
+        if not matches:
+            return None
+
+        active_win = (
+            target_window if target_window is not None else self._active_window_id()
+        )
+        tracked_pane = self.get_viewer_pane_id()
+
+        def _pick(
+            candidates: list[tuple[str, str, bool, bool]]
+        ) -> tuple[str, str, bool]:
+            if tracked_pane:
+                for p in candidates:
+                    if p[0] == tracked_pane:
+                        return (p[0], p[1], p[2])
+            first = candidates[0]
+            return (first[0], first[1], first[2])
+
+        if active_win:
+            on_target = [m for m in matches if m[1] == active_win]
+            if on_target:
+                return _pick(on_target)
+            if window_only:
+                return None
+
+        if window_only:
+            on_active_flag = [m for m in matches if m[3]]
+            if on_active_flag:
+                return _pick(on_active_flag)
+            return None
+
+        return _pick(matches)
+
+    def find_viewer_pane(
+        self, window_only: bool = False
+    ) -> tuple[str, str, bool] | None:
+        """Find a live @notify_viewer pane returning (pane_id, window_id, is_active)."""
+        return self._find_viewer_pane(window_only=window_only)
+
+    def _compact_dimensions(self, session: str | None = None) -> tuple[int, int]:
+        client_w, client_h = self.get_client_size(session=session)
+        return (
+            resolve_dimension(self.cfg.geometry.compact_width, client_w, minimum=1),
+            resolve_dimension(self.cfg.geometry.compact_height, client_h, minimum=1),
+        )
+
+    def _expanded_dimensions(self, session: str | None = None) -> tuple[int, int]:
+        client_w, client_h = self.get_client_size(session=session)
+        return (
+            resolve_dimension(self.cfg.geometry.expanded_width, client_w, minimum=1),
+            resolve_dimension(self.cfg.geometry.expanded_height, client_h, minimum=1),
+        )
+
+    def _launch_floating_pane(
+        self,
+        cmd_args: Sequence[str],
+        *,
+        target_window: str | None,
+        focus: bool,
+        width: int,
+        height: int,
+        position: str,
+        title: str,
+    ) -> str | None:
+        cmd_str = shlex.join(cmd_args)
+        args = ["new-pane", "-A"]
+        if not focus:
+            args.append("-d")
+        if target_window:
+            args.extend(["-t", target_window])
+        args.extend(
+            [
+                "-x",
+                str(width),
+                "-y",
+                str(height),
+                "-P",
+                "-F",
+                "#{pane_id}",
+                "-T",
+                title,
+                cmd_str,
+            ]
+        )
+        res = self._run(args)
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+        new_pane_id = res.stdout.strip().splitlines()[0].strip()
+        if not new_pane_id:
+            return None
+
+        self._run(["move-pane", "-t", new_pane_id, "-P", position])
+        return new_pane_id
+
+    def _launch_popup(
+        self,
+        cmd_args: Sequence[str],
+        *,
+        width: int,
+        height: int,
+        title: str,
+    ) -> None:
+        cmd_str = shlex.join(cmd_args)
+        self._run_bg(
+            [
+                "display-popup",
+                "-E",
+                "-w",
+                str(width),
+                "-h",
+                str(height),
+                "-T",
+                title,
+                cmd_str,
+            ]
+        )
+
+    def _spawn_floating_viewer(
+        self,
+        self_bin: str,
+        *,
+        target_window: str | None,
+        focus: bool,
+        width: int,
+        height: int,
+        position: str,
+    ) -> str | None:
+        new_pane_id = self._launch_floating_pane(
+            [self_bin, "--viewer"],
+            target_window=target_window,
+            focus=focus,
+            width=width,
+            height=height,
+            position=position,
+            title="Notifications",
+        )
+        if new_pane_id is None:
+            return None
+
+        self._run(["set-option", "-p", "-t", new_pane_id, "@notify_viewer", "1"])
+        self.set_viewer_open(True, pane_id=new_pane_id)
+        return new_pane_id
+
+    def _transfer_viewer_to_window(
+        self,
+        self_bin: str,
+        *,
+        old_pane_id: str,
+        target_window: str | None,
+        focus: bool,
+        session: str | None = None,
+    ) -> str | None:
+        ui_state = self.load_ui_state()
+        if ui_state is not None and ui_state.window_expanded:
+            w, h = self._expanded_dimensions(session=session)
+            pos = "centre"
+        else:
+            w, h = self._compact_dimensions(session=session)
+            pos = self.cfg.geometry.position
+
+        # Spawn and register new pane BEFORE killing old_pane_id so old viewer's
+        # exit handler sees @notify_viewer_pane != self.pane_id and preserves @notify_open 1.
+        new_pane_id = self._spawn_floating_viewer(
+            self_bin,
+            target_window=target_window,
+            focus=focus,
+            width=w,
+            height=h,
+            position=pos,
+        )
+        if new_pane_id is None:
+            return None
+
+        if new_pane_id != old_pane_id:
+            self._run(["kill-pane", "-t", old_pane_id])
+        return new_pane_id
+
+    def open_or_signal_viewer(
+        self,
+        self_bin: str,
+        force_focus: bool = False,
+        session: str | None = None,
+    ) -> None:
+        """Open a single notification viewer or signal an existing live viewer via SIGUSR1."""
+        version = self.server_version()
+        if not version:
+            return
+
+        focus = force_focus or self.cfg.behavior.steal_focus
+        if is_floating_supported(version):
+            target_win = self._active_window_id(session=session)
+            existing = self._find_viewer_pane(
+                window_only=True, target_window=target_win or None
+            )
+            if existing is not None:
+                pane_id, _, is_active = existing
+                self.signal_live_viewers()
+                if force_focus and not is_active:
+                    self._run(["select-pane", "-t", pane_id])
+                return
+
+            anywhere = self._find_viewer_pane(window_only=False)
+            if anywhere is not None:
+                old_pane_id, _, _ = anywhere
+                if self.cfg.behavior.follow_window or force_focus:
+                    self._transfer_viewer_to_window(
+                        self_bin,
+                        old_pane_id=old_pane_id,
+                        target_window=target_win or session,
+                        focus=focus,
+                        session=session,
+                    )
+                else:
+                    self.signal_live_viewers()
+                return
+
+            self.clear_ui_state()
+            w, h = self._compact_dimensions(session=session)
+            self._spawn_floating_viewer(
+                self_bin,
+                target_window=target_win or session,
+                focus=focus,
+                width=w,
+                height=h,
+                position=self.cfg.geometry.position,
+            )
+            return
+
+        if self.signal_live_viewers() > 0:
+            return
+        w, h = self._compact_dimensions(session=session)
+        self._launch_popup(
+            [self_bin, "--viewer", "--popup-mode"],
+            width=w,
+            height=h,
+            title="Notifications",
+        )
+
+    def toggle_viewer(self, self_bin: str, has_active: bool) -> None:
+        """Toggle/focus/hide viewer on Prefix+n, or open history when queue is empty."""
+        version = self.server_version()
+        if not version:
+            return
+
+        if is_floating_supported(version):
+            active_win = self._active_window_id()
+            on_window = self._find_viewer_pane(
+                window_only=True, target_window=active_win or None
+            )
+            if on_window is not None:
+                pane_id, _, is_active = on_window
+                if is_active:
+                    self._run(["kill-pane", "-t", pane_id])
+                    self.set_viewer_open(False)
+                    self.clear_ui_state()
+                else:
+                    self._run(["select-pane", "-t", pane_id])
+                return
+
+            anywhere = self._find_viewer_pane(window_only=False)
+            if anywhere is not None:
+                old_pane_id, _, _ = anywhere
+                self._transfer_viewer_to_window(
+                    self_bin,
+                    old_pane_id=old_pane_id,
+                    target_window=active_win or None,
+                    focus=True,
+                )
+                return
+
+            if has_active:
+                self.open_or_signal_viewer(self_bin, force_focus=True)
+            else:
+                self.open_history_pane(self_bin)
+            return
+
+        if has_active:
+            self.open_or_signal_viewer(self_bin, force_focus=True)
+        else:
+            self.open_history_pane(self_bin)
+
+    def follow_active_window(self, self_bin: str) -> bool:
+        """Move open viewer floating pane onto newly active window without unzooming."""
+        if not self.cfg.behavior.follow_window:
+            return False
+        if not self.supports_floating():
+            return False
+        if self.get_option("@notify_open") != "1":
+            return False
+
+        active_win = self._active_window_id()
+        if not active_win:
+            return False
+
+        if self._find_viewer_pane(window_only=True, target_window=active_win) is not None:
+            return False
+
+        anywhere = self._find_viewer_pane(window_only=False)
+        if anywhere is None:
+            self.set_viewer_open(False)
+            self.clear_ui_state()
+            return False
+
+        old_pane_id, _, _ = anywhere
+        new_pane_id = self._transfer_viewer_to_window(
+            self_bin,
+            old_pane_id=old_pane_id,
+            target_window=active_win,
+            focus=False,
+        )
+        return new_pane_id is not None
+
+    def resize_viewer_pane(
+        self,
+        pane_id: str,
+        expanded: bool,
+        saved_geometry: tuple[int, int, int, int] | None = None,
+    ) -> tuple[int, int, int, int] | None:
+        """Expand viewer pane centered or collapse back to saved/compact geometry."""
+        if not pane_id:
+            return saved_geometry
+
+        if expanded:
+            geom_res = self._run(
+                [
+                    "display-message",
+                    "-t",
+                    pane_id,
+                    "-p",
+                    "#{pane_left} #{pane_top} #{pane_width} #{pane_height}",
+                ]
+            )
+            if geom_res.returncode != 0:
+                return saved_geometry
+            parsed = _parse_int_tokens(geom_res.stdout, 4)
+            # tmux reports inner pane coordinates/dimensions inside the 1-cell border,
+            # while resize-pane -x/-y and move-pane -X/-Y operate on the outer border box.
+            current_geom = (
+                (
+                    max(0, parsed[0] - 1),
+                    max(0, parsed[1] - 1),
+                    parsed[2] + 2,
+                    parsed[3] + 2,
+                )
+                if parsed is not None
+                else saved_geometry
+            )
+            target_w, target_h = self._expanded_dimensions()
+            self._run(["resize-pane", "-t", pane_id, "-x", str(target_w), "-y", str(target_h)])
+            self._run(["move-pane", "-t", pane_id, "-P", "centre"])
+            return current_geom
+
+        if saved_geometry is not None:
+            client_w, client_h = self.get_client_size()
+            sx, sy, sw, sh = saved_geometry
+            w = max(1, min(int(sw), client_w))
+            h = max(1, min(int(sh), client_h))
+            x = max(0, min(int(sx), max(0, client_w - w)))
+            y = max(0, min(int(sy), max(0, client_h - h)))
+            self._run(["resize-pane", "-t", pane_id, "-x", str(w), "-y", str(h)])
+            self._run(["move-pane", "-t", pane_id, "-X", str(x), "-Y", str(y)])
+            return None
+
+        compact_w, compact_h = self._compact_dimensions()
+        self._run(["resize-pane", "-t", pane_id, "-x", str(compact_w), "-y", str(compact_h)])
+        self._run(["move-pane", "-t", pane_id, "-P", self.cfg.geometry.position])
+        return None
+
+    def jump_to_pane(self, pane_id: str) -> bool:
+        """Verify *pane_id* exists across all sessions and switch client/focus to it."""
+        if not pane_id:
+            return False
+        res = self._run(["list-panes", "-a", "-F", "#{pane_id}"])
+        if res.returncode != 0:
+            return False
+        panes = {line.strip() for line in res.stdout.splitlines() if line.strip()}
+        if pane_id not in panes:
+            return False
+
+        self._run(["switch-client", "-t", pane_id])
+        sel = self._run(["select-pane", "-t", pane_id])
+        return sel.returncode == 0
+
+    def open_history_pane(self, self_bin: str) -> None:
+        """Open the fzf all-history browser in a separate floating pane or popup."""
+        version = self.server_version()
+        if not version:
+            return
+
+        client_w, client_h = self.get_client_size()
+        w = resolve_dimension(self.cfg.geometry.history_width, client_w, minimum=1)
+        h = resolve_dimension(self.cfg.geometry.history_height, client_h, minimum=1)
+
+        if is_floating_supported(version):
+            active_win = self._active_window_id()
+            self._launch_floating_pane(
+                [self_bin, "--history"],
+                target_window=active_win or None,
+                focus=True,
+                width=w,
+                height=h,
+                position="centre",
+                title="Notification History",
+            )
+            return
+
+        self._launch_popup(
+            [self_bin, "--history"],
+            width=w,
+            height=h,
+            title="Notification History",
+        )
