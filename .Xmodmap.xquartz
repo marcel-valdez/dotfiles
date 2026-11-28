@@ -1,0 +1,32 @@
+! .Xmodmap.xquartz -- keymap tweaks for XQuartz on macOS only. NOT for Linux.
+!
+! Mac setup (once per Mac): XQuartz only reads ~/.Xmodmap, so link it there:
+!     ln -s .Xmodmap.xquartz ~/.Xmodmap
+! ~/.Xmodmap is deliberately untracked: Linux X sessions load .Xmodmap.linux
+! from .xsession instead.
+!
+! XQuartz runs `xmodmap ~/.Xmodmap` itself at startup and whenever it reloads
+! the keyboard layout. XQuartz keycodes are macOS virtual keycodes + 8 and do
+! NOT match Linux (evdev) keycodes, so never load a Linux keymap here: the
+! Linux one turned Left Shift into Alt, 0 into Control and the arrows into Super.
+!
+! Give X11 apps (e.g. Emacs over `ssh -Y`) the same modifier layout as a Linux
+! PC keyboard:
+!   Option  (keycodes 66/69): Alt_L/Alt_R + Meta_L/Meta_R on mod1 -> Emacs M-
+!   Command (keycodes 63/71): Super_L/Super_R on mod4              -> Emacs s-
+! (XQuartz's default is Option = Alt -> Emacs A-, Command = Meta -> Emacs M-.)
+!
+! Uses explicit keycodes so it is safe to apply more than once. Requires
+! XQuartz > Settings > Input > "Option keys send Alt_L and Alt_R" (enabled).
+
+clear mod1
+clear mod2
+clear mod4
+
+keycode 66 = Alt_L Meta_L
+keycode 69 = Alt_R Meta_R
+keycode 63 = Super_L
+keycode 71 = Super_R
+
+add mod1 = Alt_L Alt_R
+add mod4 = Super_L Super_R

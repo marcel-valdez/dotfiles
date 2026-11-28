@@ -24,7 +24,10 @@
 .tmux.conf.local
 !.gitignore
 !.XCompose
-!.Xmodmap
+# ~/.Xmodmap stays untracked: on macOS it is a local symlink to .Xmodmap.xquartz
+# (XQuartz loads ~/.Xmodmap); Linux X sessions load .Xmodmap.linux via .xsession.
+!.Xmodmap.linux
+!.Xmodmap.xquartz
 !.xinitrc
 !.xsession
 !.xprofile

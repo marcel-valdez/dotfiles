@@ -28,8 +28,10 @@ echo "$(today) $(now) Executed .xsession during initialization" >> ~/.xstartup.l
 # this file does not seem to be executed during cinnamon session initialization,
 # so we are calling it from .xsessionrc (which does seem to be called)
 
-cmd_exists xmodmap && [[ -e ~/.Xmodmap ]] &&\
-  xmodmap ~/.Xmodmap >> ~/.xstartup.log
+# Linux keymap tweaks. Kept out of ~/.Xmodmap because XQuartz (macOS) loads
+# that file automatically, and these Linux keycodes scramble a Mac keyboard.
+cmd_exists xmodmap && [[ -e ~/.Xmodmap.linux ]] &&\
+  xmodmap ~/.Xmodmap.linux >> ~/.xstartup.log
 
 # Initialize logitech trackball mouse (the /usr/share/X11/xorg.conf.d/10-evdev.conf did not work)
 
