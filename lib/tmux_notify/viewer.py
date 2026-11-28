@@ -122,23 +122,56 @@ def compute_next_after_archive(
     return queue[pos - 1].id
 
 
+def _expand_base_key(base: str) -> set[str]:
+    """Expand a single unmodified key name or punctuation char into equivalent forms."""
+    out: set[str] = {base}
+    if len(base) == 1 and not base.isalnum():
+        out.add(_character_to_key(base))
+    canonical_base = REPLACED_KEYS.get(base, base)
+    if canonical_base in KEY_TO_UNICODE_NAME or base in REPLACED_KEYS:
+        ch = key_to_character(canonical_base) or key_to_character(base)
+        if ch:
+            out.add(ch)
+    return out
+
+
 def _expand_key_spec(spec: str) -> frozenset[str]:
     """Expand a single key config spec into all equivalent Textual key names."""
     out: set[str] = {spec}
-    if len(spec) == 1 and not spec.isalnum():
-        out.add(_character_to_key(spec))
-    elif "+" in spec:
-        mods, base = spec.rsplit("+", 1)
-        if len(base) == 1 and not base.isalnum():
-            out.add(f"{mods}+{_character_to_key(base)}")
-        canonical_base = REPLACED_KEYS.get(base, base)
-        if canonical_base in KEY_TO_UNICODE_NAME or base in REPLACED_KEYS:
-            ch = key_to_character(canonical_base) or key_to_character(base)
-            if ch:
-                out.add(f"{mods}+{ch}")
-        if "shift+" in mods.lower() and len(base) == 1 and base.isalpha():
-            out.add(f"{mods}+{base.lower()}")
-            out.add(f"{mods}+{base.upper()}")
+    if len(spec) == 1 or "+" not in spec:
+        out.update(_expand_base_key(spec))
+        if len(spec) == 1 and spec.isalpha() and spec.isupper():
+            out.update({f"shift+{spec.lower()}", f"shift+{spec}"})
+        return frozenset(out)
+
+    mods_raw, base = spec.rsplit("+", 1)
+    if not base and mods_raw.endswith("+"):
+        mods_raw = mods_raw[:-1]
+        base = "+"
+    mod_parts = [m.lower() for m in mods_raw.split("+") if m]
+    if not mod_parts:
+        out.update(_expand_base_key(base))
+        return frozenset(out)
+
+    has_shift = "shift" in mod_parts
+    non_shift = sorted(m for m in mod_parts if m != "shift")
+
+    if len(base) == 1 and base.isalpha() and (has_shift or base.isupper()):
+        lower_b = base.lower()
+        upper_b = base.upper()
+        shifted_prefix = [*non_shift, "shift"]
+        out.add("+".join([*shifted_prefix, lower_b]))
+        out.add("+".join([*shifted_prefix, upper_b]))
+        if non_shift:
+            out.add("+".join([*non_shift, upper_b]))
+        else:
+            out.add(upper_b)
+        return frozenset(out)
+
+    norm_mods = "+".join(sorted(mod_parts))
+    for base_alias in _expand_base_key(base):
+        out.add(f"{mods_raw}+{base_alias}")
+        out.add(f"{norm_mods}+{base_alias}")
     return frozenset(out)
 
 
