@@ -11,6 +11,7 @@ import time
 
 import pytest
 
+from tmux_notify import tmux_ctl
 from tmux_notify.config import NotifyConfig, load_config
 from tmux_notify.tmux_ctl import (
     TmuxController,
@@ -435,6 +436,53 @@ def test_signal_live_viewers_ignores_stale_and_non_viewer_pids(
     assert (viewers_dir.stat().st_mode & 0o777) == 0o700
     ctl.unregister_viewer_pid(123456)
     assert not reg.exists()
+
+
+def test_signal_live_viewers_without_proc_verifies_pids_via_ps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # macOS has no /proc: live viewer PIDs are verified with `ps -o command=`.
+    monkeypatch.setattr(tmux_ctl, "_PROC_ROOT", tmp_path / "no_proc")
+    cfg = _make_cfg(tmp_path)
+    ctl = TmuxController(cfg, runner=RecordingTmuxRunner())
+    viewers_dir = cfg.runtime_dir / "viewers"
+    viewers_dir.mkdir(parents=True, mode=0o700)
+    (viewers_dir / "999999").write_text("999999\n", encoding="utf-8")
+
+    viewer = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import signal, time; got=[]; signal.signal(signal.SIGUSR1, lambda *a: got.append(1)); "
+            "[time.sleep(0.02) for _ in range(150) if not got]; print('SIGUSR1' if got else 'TIMEOUT')",
+            "tmux_notify_ps_viewer",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    unrelated = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(5)", "unrelated_worker"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        ctl.register_viewer_pid(viewer.pid)
+        (viewers_dir / str(unrelated.pid)).write_text(f"{unrelated.pid}\n", encoding="utf-8")
+        time.sleep(0.15)  # allow child to install signal handler
+
+        assert ctl.signal_live_viewers() == 1
+        out, _ = viewer.communicate(timeout=3)
+        assert out.strip() == "SIGUSR1"
+        assert not (viewers_dir / "999999").exists()
+        assert not (viewers_dir / str(unrelated.pid)).exists()
+        assert unrelated.poll() is None
+    finally:
+        for proc in (viewer, unrelated):
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+        ctl.unregister_viewer_pid(viewer.pid)
 
 
 def test_toggle_and_follow_decisions(tmp_path: Path) -> None:

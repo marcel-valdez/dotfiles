@@ -23,13 +23,40 @@ _FLOATING_VERSION_RE = re.compile(
 )
 
 _TMUX_TIMEOUT_SEC = 3.0
+_PS_TIMEOUT_SEC = 2.0
 _DEFAULT_CLIENT_SIZE = (80, 24)
 _VIEWER_CMDLINE_MARKER = b"tmux_notify"
+_PROC_ROOT = Path("/proc")
 
 
 def is_floating_supported(version_str: str) -> bool:
     """Return True iff *version_str* supports tmux 3.8+ floating panes."""
     return bool(_FLOATING_VERSION_RE.match(version_str.strip()))
+
+
+def _read_pid_cmdline(pid: int) -> bytes | None:
+    """Return *pid*'s command line, or None when no such process is running.
+
+    Reads /proc/<pid>/cmdline (NUL-separated argv) where /proc exists. macOS has
+    no /proc, so it asks `ps -o command= -p <pid>` instead (space-separated argv,
+    which the viewer marker substring check accepts all the same).
+    """
+    if _PROC_ROOT.is_dir():
+        try:
+            return (_PROC_ROOT / str(pid) / "cmdline").read_bytes()
+        except OSError:
+            return None
+    try:
+        proc = subprocess.run(
+            ["ps", "-o", "command=", "-p", str(pid)],
+            capture_output=True,
+            timeout=_PS_TIMEOUT_SEC,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    cmdline = proc.stdout.strip()
+    return cmdline if proc.returncode == 0 and cmdline else None
 
 
 @dataclass(**DATACLASS_SLOTS)
@@ -214,10 +241,8 @@ class TmuxController:
                 entry.unlink(missing_ok=True)
                 continue
 
-            cmdline_path = Path(f"/proc/{pid}/cmdline")
-            try:
-                cmdline = cmdline_path.read_bytes()
-            except OSError:
+            cmdline = _read_pid_cmdline(pid)
+            if cmdline is None:
                 entry.unlink(missing_ok=True)
                 continue
 
