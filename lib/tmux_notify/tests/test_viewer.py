@@ -15,6 +15,7 @@ from tmux_notify.store import Notification, NotificationStore
 from tmux_notify.tmux_ctl import ViewerUIState
 from tmux_notify.viewer import (
     NotificationViewerApp,
+    _expand_key_spec,
     compute_next_after_archive,
     compute_next_after_rotate,
 )
@@ -826,3 +827,69 @@ async def test_follow_ui_state_restore_empty_startup_and_external_delete_while_p
         assert app.current_id == n2.id
         assert app.paging is False
         assert tmux.resize_calls == [("%12", False, (100, 0, 56, 10))]
+
+
+def test_expand_key_spec_handles_shift_case_and_punctuation_aliases() -> None:
+    assert {"ctrl+shift+e", "ctrl+shift+E", "ctrl+E"} <= _expand_key_spec(
+        "ctrl+shift+e"
+    )
+    assert {"alt+shift+e", "alt+shift+E", "alt+E"} <= _expand_key_spec(
+        "alt+shift+e"
+    )
+    assert {"alt+E", "alt+shift+e", "alt+shift+E"} <= _expand_key_spec("alt+E")
+    assert {"ctrl+E", "ctrl+shift+e", "ctrl+shift+E"} <= _expand_key_spec("ctrl+E")
+    assert {"shift+e", "shift+E", "E"} <= _expand_key_spec("shift+e")
+
+    assert {"question_mark", "?"} <= _expand_key_spec("question_mark")
+    assert {"?", "question_mark"} <= _expand_key_spec("?")
+    assert {"less_than_sign", "<"} <= _expand_key_spec("less_than_sign")
+    assert {"greater_than_sign", ">"} <= _expand_key_spec("greater_than_sign")
+    assert {"alt+<", "alt+less_than_sign"} <= _expand_key_spec("alt+<")
+    assert {"alt+less_than_sign", "alt+<"} <= _expand_key_spec("alt+less_than_sign")
+
+    # Lowercase / non-shifted variants must remain distinct.
+    assert _expand_key_spec("e") == frozenset({"e"})
+    assert _expand_key_spec("ctrl+e") == frozenset({"ctrl+e"})
+
+
+@pytest.mark.asyncio
+async def test_single_entry_shift_and_alias_config_overrides_match_equivalents(
+    tmp_path: Path,
+) -> None:
+    # 1. archive_older = ["ctrl+shift+e"] matches a "ctrl+E" key event; help = ["question_mark"] matches "?".
+    cfg1 = _make_cfg(
+        tmp_path / "cfg1",
+        '[keys]\narchive_older = ["ctrl+shift+e"]\nhelp = ["question_mark"]\n',
+    )
+    store1 = _make_store(cfg1)
+    tmux1 = StubTmuxController(cfg1)
+    base = time.time()
+    store1.insert("Old1", "M1", now=base - 200.0)
+    store1.insert("Old2", "M2", now=base - 100.0)
+
+    app1 = NotificationViewerApp(store1, cfg1, tmux1, "/bin/tmux-notify")
+    async with app1.run_test(size=(80, 12)) as pilot1:
+        await pilot1.press("?")
+        assert app1.help_open is True
+        await pilot1.press("?")
+        assert app1.help_open is False
+
+        await pilot1.press("ctrl+E")
+        assert store1.list_active() == []
+        assert app1.is_running is False
+
+    # 2. archive_all = ["alt+E"] matches an "alt+shift+e" key event.
+    cfg2 = _make_cfg(
+        tmp_path / "cfg2",
+        '[keys]\narchive_all = ["alt+E"]\n',
+    )
+    store2 = _make_store(cfg2)
+    tmux2 = StubTmuxController(cfg2)
+    store2.insert("All1", "M1", now=base - 200.0)
+    store2.insert("All2", "M2", now=base - 100.0)
+
+    app2 = NotificationViewerApp(store2, cfg2, tmux2, "/bin/tmux-notify")
+    async with app2.run_test(size=(80, 12)) as pilot2:
+        await pilot2.press("alt+shift+e")
+        assert store2.list_active() == []
+        assert app2.is_running is False
