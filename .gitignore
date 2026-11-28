@@ -39,6 +39,11 @@
 !.wezterm.lua
 !.fzf.bash
 !lib/
+!lib/tmux_notify/
+!lib/tmux_notify/*.py
+!lib/tmux_notify/tests/
+!lib/tmux_notify/tests/*.py
+**/__pycache__/
 !res/
 !res/*
 !docs/

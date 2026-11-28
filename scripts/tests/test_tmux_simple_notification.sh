@@ -17,7 +17,8 @@
 
 set -uo pipefail
 
-TMUX_NOTIFY="${TMUX_NOTIFY:-${HOME}/bin/tmux-notify}"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+TMUX_NOTIFY="${TMUX_NOTIFY:-${REPO_ROOT}/scripts/tmux-simple-notification}"
 PASS_COUNT=0
 FAIL_COUNT=0
 
