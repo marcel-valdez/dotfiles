@@ -1,0 +1,647 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Nested-Tmux E2E Test Suite for tmux-notify v2 (tmux 3.8+ & <3.8 popup mode)
+# ==============================================================================
+# Exercises:
+#   1. Unfocused floating pane above zoomed tiled pane + single-pane reuse
+#   2. Cross-window follow preserving zoom + zero-subprocess hook guard when closed
+#   3. Prefix + n toggle (focus / hide / history-when-empty), Enter -> pane jump,
+#      --history floating pane, and archive-all auto-close
+#   4. Zero-cost status daemon badge format + missing-venv legacy fallback
+#   5. No-tmux-server SQLite ingest persistence + --popup-mode any-key dismiss
+#
+# Usage:
+#   bash scripts/tests/test_tmux_notify_v2.sh
+# ==============================================================================
+
+set -uo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+TMUX_BIN="${TMUX_BIN:-tmux}"
+TMUX_CONF="${TMUX_CONF:-${REPO_ROOT}/.tmux.conf}"
+REAL_HOME="${HOME}"
+REAL_VENV="${TMUX_NOTIFY_VENV:-${REAL_HOME}/.local/share/tmux-notify/venv}"
+PASS_COUNT=0
+FAIL_COUNT=0
+unset TMUX TMUX_PANE
+
+TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/test_tmux_notify_v2_XXXXXX")"
+declare -a ACTIVE_SOCKS=()
+
+cleanup_suite() {
+  local s
+  for s in "${ACTIVE_SOCKS[@]}"; do
+    "${TMUX_BIN}" -S "${s}" kill-server 2>/dev/null || true
+  done
+  rm -rf "${TEST_ROOT}" 2>/dev/null || true
+}
+trap cleanup_suite EXIT
+
+assert_eq() {
+  local expected="$1"
+  local actual="$2"
+  local msg="$3"
+  if [[ "${expected}" == "${actual}" ]]; then
+    PASS_COUNT=$((PASS_COUNT + 1))
+  else
+    echo "FAIL: ${msg} (expected='${expected}', actual='${actual}')" >&2
+    FAIL_COUNT=$((FAIL_COUNT + 1))
+  fi
+}
+
+assert_true() {
+  local msg="$1"
+  shift
+  if "$@"; then
+    PASS_COUNT=$((PASS_COUNT + 1))
+  else
+    echo "FAIL: ${msg}" >&2
+    FAIL_COUNT=$((FAIL_COUNT + 1))
+  fi
+}
+
+make_fake_home() {
+  local case_dir="$1"
+  local fake_home="${case_dir}/home"
+  mkdir -p "${fake_home}/bin" "${fake_home}/scripts" "${case_dir}/runtime"
+  ln -sf "${REPO_ROOT}/bin/tmux-notify" "${fake_home}/bin/tmux-notify"
+  ln -sf "${REPO_ROOT}/scripts/tmux-simple-notification" "${fake_home}/scripts/tmux-simple-notification"
+  if [[ -x "${REAL_HOME}/bin/fzf" ]]; then
+    ln -sf "${REAL_HOME}/bin/fzf" "${fake_home}/bin/fzf"
+  fi
+  echo "${fake_home}"
+}
+
+run_pty_scenario() {
+  local name="$1"
+  local script_body="$2"
+  local case_dir fake_home sock py_script output parsed item_name expected actual rc parse_rc
+  case_dir="$(mktemp -d "${TEST_ROOT}/${name}_XXXXXX")"
+  fake_home="$(make_fake_home "${case_dir}")"
+  sock="${case_dir}/tmux.sock"
+  ACTIVE_SOCKS+=("${sock}")
+  py_script="${case_dir}/driver.py"
+
+  cat > "${py_script}" <<PYEOF
+import fcntl
+import json
+import os
+import pty
+import re
+import select
+import sqlite3
+import struct
+import subprocess
+import sys
+import termios
+import time
+
+TMUX_BIN = sys.argv[1]
+TMUX_CONF = sys.argv[2]
+FAKE_HOME = sys.argv[3]
+SOCK = sys.argv[4]
+CASE_DIR = sys.argv[5]
+REAL_VENV = sys.argv[6]
+
+DB_PATH = os.path.join(CASE_DIR, "notifications.db")
+CFG_PATH = os.path.join(CASE_DIR, "config.toml")
+RT_DIR = os.path.join(CASE_DIR, "runtime")
+NOTIFY_BIN = os.path.join(FAKE_HOME, "bin", "tmux-notify")
+
+base_env = os.environ.copy()
+base_env.pop("TMUX", None)
+base_env.pop("TMUX_PANE", None)
+base_env["HOME"] = FAKE_HOME
+base_env["TERM"] = "xterm-256color"
+base_env["TMUX_NOTIFY_VENV"] = REAL_VENV
+base_env["TMUX_NOTIFY_DB"] = DB_PATH
+base_env["TMUX_NOTIFY_CONFIG"] = CFG_PATH
+base_env["TMUX_NOTIFY_RUNTIME_DIR"] = RT_DIR
+base_env["PATH"] = f"{os.path.join(FAKE_HOME, 'bin')}:{base_env.get('PATH', '')}"
+
+
+def tmux(*args):
+    return subprocess.run(
+        [TMUX_BIN, "-S", SOCK, *args],
+        capture_output=True,
+        text=True,
+        env=base_env,
+    )
+
+
+def notify(*args):
+    t0 = time.monotonic()
+    res = subprocess.run(
+        [NOTIFY_BIN, *args],
+        capture_output=True,
+        text=True,
+        env=notify_env,
+    )
+    return res, time.monotonic() - t0
+
+
+def wait_until(pred, timeout=5.0, interval=0.05):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        val = pred()
+        if val:
+            return val
+        time.sleep(interval)
+    return pred()
+
+
+def list_all_panes():
+    r = tmux(
+        "list-panes",
+        "-a",
+        "-F",
+        "#{pane_id}\\t#{window_id}\\t#{pane_active}\\t#{pane_floating_flag}\\t#{window_zoomed_flag}\\t#{@notify_viewer}\\t#{pane_title}",
+    )
+    rows = []
+    for ln in r.stdout.splitlines():
+        if not ln.strip():
+            continue
+        parts = ln.split("\\t")
+        if len(parts) < 7:
+            continue
+        rows.append({
+            "pane_id": parts[0],
+            "window_id": parts[1],
+            "pane_active": parts[2],
+            "floating": parts[3],
+            "zoomed": parts[4],
+            "notify_viewer": parts[5],
+            "title": parts[6],
+        })
+    return rows
+
+
+def viewer_panes(window_id=None):
+    return [
+        p for p in list_all_panes()
+        if p["notify_viewer"] == "1" and (window_id is None or p["window_id"] == window_id)
+    ]
+
+
+def history_panes():
+    return [
+        p for p in list_all_panes()
+        if p["floating"] == "1" and p["title"] == "Notification History"
+    ]
+
+
+def get_opt(opt_name):
+    return tmux("show-options", "-gqv", opt_name).stdout.strip()
+
+
+def active_viewer_pid_count():
+    vdir = os.path.join(RT_DIR, "viewers")
+    if not os.path.isdir(vdir):
+        return 0
+    return len([f for f in os.listdir(vdir) if f.isdigit()])
+
+
+results = []
+
+
+def check(desc, expected, actual):
+    results.append({"name": desc, "expected": str(expected), "actual": str(actual)})
+
+
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+client = subprocess.Popen(
+    [TMUX_BIN, "-S", SOCK, "-f", TMUX_CONF, "new-session", "-s", "v2test"],
+    stdin=slave,
+    stdout=slave,
+    stderr=slave,
+    env=base_env,
+    close_fds=True,
+)
+os.close(slave)
+
+
+def drain(duration=0.12):
+    buf = b""
+    deadline = time.monotonic() + duration
+    while time.monotonic() < deadline:
+        if select.select([master], [], [], 0.02)[0]:
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += chunk
+    return buf.decode("utf-8", "replace")
+
+
+def send_keys(seq: bytes, wait: float = 0.15):
+    os.write(master, seq)
+    return drain(wait)
+
+
+try:
+    attached = wait_until(lambda: tmux("list-clients", "-F", "#{client_tty}").stdout.strip())
+    if not attached:
+        print(json.dumps({"error": "tmux client failed to attach"}))
+        sys.exit(1)
+
+    server_pid = tmux("display-message", "-p", "#{pid}").stdout.strip()
+    notify_env = dict(base_env)
+    notify_env["TMUX"] = f"{SOCK},{server_pid},0"
+
+${script_body}
+
+    print(json.dumps({"results": results}))
+finally:
+    tmux("kill-server")
+    try:
+        client.terminate()
+        client.wait(timeout=2)
+    except Exception:
+        client.kill()
+    try:
+        os.close(master)
+    except OSError:
+        pass
+PYEOF
+
+  rc=0
+  output="$(python3 "${py_script}" "${TMUX_BIN}" "${TMUX_CONF}" "${fake_home}" "${sock}" "${case_dir}" "${REAL_VENV}")" || rc=$?
+  assert_eq "0" "${rc}" "${name}: PTY driver exited 0"
+  if [[ -z "${output}" ]]; then
+    assert_eq "non-empty JSON" "" "${name}: PTY driver produced output"
+    "${TMUX_BIN}" -S "${sock}" kill-server 2>/dev/null || true
+    return
+  fi
+
+  parse_rc=0
+  parsed="$(python3 -c '
+import json, sys
+data = json.loads(sys.stdin.read())
+if "error" in data:
+    err = data["error"]
+    print(f"driver error\tok\t{err}")
+    sys.exit(0)
+for r in data["results"]:
+    name, expected, actual = r["name"], r["expected"], r["actual"]
+    print(f"{name}\t{expected}\t{actual}")
+' <<< "${output}")" || parse_rc=$?
+  assert_eq "0" "${parse_rc}" "${name}: JSON parsed cleanly"
+
+  if [[ -n "${parsed}" ]]; then
+    while IFS=$'\t' read -r item_name expected actual; do
+      assert_eq "${expected}" "${actual}" "${name}: ${item_name}"
+    done <<< "${parsed}"
+  else
+    assert_eq "non-empty results" "" "${name}: produced assertions"
+  fi
+
+  "${TMUX_BIN}" -S "${sock}" kill-server 2>/dev/null || true
+}
+
+test_unfocused_floating_pane_above_zoom_and_single_pane_reuse() {
+  run_pty_scenario "zoom_and_reuse" '
+    p0 = tmux("display-message", "-t", "v2test", "-p", "#{pane_id}").stdout.strip()
+    tmux("split-window", "-h", "-t", "v2test")
+    tmux("select-pane", "-t", p0)
+    tmux("resize-pane", "-Z", "-t", "v2test")
+    drain(0.1)
+
+    res1, elapsed1 = notify("--select-pane", p0, "--", "--history", "Body text")
+    check("first notify exits 0", 0, res1.returncode)
+    check("first notify non-blocking <1s", True, elapsed1 < 1.0)
+
+    vp = wait_until(lambda: viewer_panes() if active_viewer_pid_count() >= 1 else [])
+    check("exactly one @notify_viewer pane created", 1, len(vp))
+    if vp:
+        check("viewer pane is floating", "1", vp[0]["floating"])
+        check("viewer pane is unfocused", "0", vp[0]["pane_active"])
+    active_p0 = [p for p in list_all_panes() if p["pane_id"] == p0][0]
+    check("tiled pane remains active", "1", active_p0["pane_active"])
+    check("window remains zoomed", "1", active_p0["zoomed"])
+    check("@notify_unread == 1", "1", get_opt("@notify_unread"))
+    check("@notify_open == 1", "1", get_opt("@notify_open"))
+
+    if vp:
+        rendered1 = wait_until(lambda: "--history" in tmux("capture-pane", "-p", "-t", vp[0]["pane_id"]).stdout)
+        check("viewer rendered --history literal title", True, bool(rendered1))
+
+    res2, elapsed2 = notify("Second", "Arrived")
+    check("second notify exits 0", 0, res2.returncode)
+    check("second notify non-blocking <1s", True, elapsed2 < 1.0)
+    unread2 = wait_until(lambda: get_opt("@notify_unread") == "2")
+    check("@notify_unread == 2", True, bool(unread2))
+    vp_after = viewer_panes()
+    check("still only one @notify_viewer pane", 1, len(vp_after))
+    if vp_after:
+        check("reused exact same viewer pane ID", vp[0]["pane_id"], vp_after[0]["pane_id"])
+        rendered2 = wait_until(lambda: "Second" in tmux("capture-pane", "-p", "-t", vp_after[0]["pane_id"]).stdout)
+        check("viewer auto-switched to Second on SIGUSR1", True, bool(rendered2))
+    active_p0_after = [p for p in list_all_panes() if p["pane_id"] == p0][0]
+    check("tiled pane still active and zoomed after 2nd notify", ("1", "1"), (active_p0_after["pane_active"], active_p0_after["zoomed"]))
+'
+}
+
+test_window_follow_preserves_zoom_and_zero_fork_when_closed() {
+  run_pty_scenario "follow_and_hooks" '
+    win1 = tmux("display-message", "-t", "v2test", "-p", "#{window_id}").stdout.strip()
+    res, _ = notify("FollowTitle", "Follow body")
+    check("notify exits 0", 0, res.returncode)
+    vp1 = wait_until(lambda: viewer_panes(win1) if active_viewer_pid_count() >= 1 else [])
+    check("viewer opened on window 1", 1, len(vp1))
+
+    win2 = tmux("new-window", "-d", "-P", "-F", "#{window_id}", "-t", "v2test:").stdout.strip()
+    tmux("split-window", "-h", "-t", win2)
+    tmux("resize-pane", "-Z", "-t", win2)
+    drain(0.1)
+
+    tmux("select-window", "-t", win2)
+    vp2 = wait_until(lambda: viewer_panes(win2) if not viewer_panes(win1) else [])
+    check("viewer followed onto window 2", 1, len(vp2))
+    check("old window 1 has 0 @notify_viewer panes", 0, len(viewer_panes(win1)))
+    if vp2:
+        check("followed viewer on window 2 is unfocused", "0", vp2[0]["pane_active"])
+        check("followed viewer on window 2 is floating", "1", vp2[0]["floating"])
+    win2_zoomed = tmux("display-message", "-t", win2, "-p", "#{window_zoomed_flag}").stdout.strip()
+    check("window 2 remains zoomed after follow", "1", win2_zoomed)
+
+    # Prefix + n focuses viewer, then Prefix + n hides viewer
+    send_keys(b"\x01n")
+    focused = wait_until(lambda: any(p["pane_active"] == "1" for p in viewer_panes(win2)))
+    check("Prefix + n focuses viewer pane", True, bool(focused))
+
+    send_keys(b"\x01n")
+    hidden = wait_until(lambda: get_opt("@notify_open") == "0" and len(viewer_panes()) == 0)
+    check("second Prefix + n hides viewer and clears @notify_open", True, bool(hidden))
+    check("0 @notify_viewer panes remain", 0, len(viewer_panes()))
+
+    hook_out = tmux("show-hooks", "-g", "after-select-window").stdout
+    check("after-select-window hook guards run-shell with @notify_open", True, "if-shell -F \"#{@notify_open}\"" in hook_out and "run-shell" in hook_out)
+    sess_hook_out = tmux("show-hooks", "-g", "client-session-changed").stdout
+    check("client-session-changed hook guards run-shell with @notify_open", True, "if-shell -F \"#{@notify_open}\"" in sess_hook_out and "run-shell" in sess_hook_out)
+
+    tmux("select-window", "-t", win1)
+    drain(0.35)
+    check("switching to win1 while closed spawns 0 viewers", 0, len(viewer_panes()))
+    check("@notify_open stays 0", "0", get_opt("@notify_open"))
+'
+}
+
+test_prefix_n_toggle_and_enter_select_pane_and_history_pane() {
+  run_pty_scenario "toggle_jump_history" '
+    p0 = tmux("display-message", "-t", "v2test", "-p", "#{pane_id}").stdout.strip()
+    p1 = tmux("split-window", "-h", "-P", "-F", "#{pane_id}", "-t", "v2test").stdout.strip()
+    tmux("select-pane", "-t", p1)
+    drain(0.1)
+
+    res, _ = notify("--select-pane", p0, "JumpTarget", "Press enter to focus p0")
+    check("notify exits 0", 0, res.returncode)
+    vp = wait_until(lambda: viewer_panes() if active_viewer_pid_count() >= 1 else [])
+    check("viewer opened", 1, len(vp))
+
+    # Hide viewer first so unread notification is hidden
+    send_keys(b"\x01n")
+    wait_until(lambda: any(p["pane_active"] == "1" for p in viewer_panes()))
+    send_keys(b"\x01n")
+    wait_until(lambda: get_opt("@notify_open") == "0" and len(viewer_panes()) == 0)
+
+    # Prefix + n with unread notifications hidden opens viewer focused
+    send_keys(b"\x01n")
+    vp_focus = wait_until(lambda: viewer_panes() if active_viewer_pid_count() >= 1 else [])
+    check("Prefix + n opens viewer", 1, len(vp_focus))
+    if vp_focus:
+        check("Prefix + n opens viewer focused", "1", vp_focus[0]["pane_active"])
+        rendered = wait_until(lambda: "JumpTarget" in tmux("capture-pane", "-p", "-t", vp_focus[0]["pane_id"]).stdout)
+        check("viewer renders JumpTarget before Enter", True, bool(rendered))
+
+    # Press Enter -> jumps focus to originating pane p0
+    send_keys(b"\r")
+    jumped = wait_until(lambda: tmux("display-message", "-t", "v2test", "-p", "#{pane_id}").stdout.strip() == p0)
+    check("Enter jumps focus to originating pane p0", True, bool(jumped))
+
+    # --history opens separate floating pane ("Notification History")
+    hres, _ = notify("--history")
+    check("--history CLI exits 0", 0, hres.returncode)
+    hp = wait_until(lambda: history_panes())
+    check("--history opens separate Notification History floating pane", 1, len(hp))
+    # Close history pane with Ctrl-g
+    send_keys(b"\x07")
+    closed_hp = wait_until(lambda: len(history_panes()) == 0)
+    check("Ctrl-g closes Notification History pane", True, bool(closed_hp))
+
+    # Focus viewer and archive all via Alt+Shift+E -> @notify_unread == 0, @notify_open == 0
+    send_keys(b"\x01n")
+    wait_until(lambda: any(p["pane_active"] == "1" for p in viewer_panes()))
+    send_keys(b"\x1bE")
+    emptied = wait_until(lambda: get_opt("@notify_unread") == "0" and get_opt("@notify_open") == "0" and len(viewer_panes()) == 0)
+    check("archive all closes viewer and resets badges", True, bool(emptied))
+
+    # Prefix + n when active queue is empty opens history pane instead of empty viewer
+    send_keys(b"\x01n")
+    hp2 = wait_until(lambda: history_panes())
+    check("Prefix + n on empty queue opens Notification History pane", 1, len(hp2))
+    check("Prefix + n on empty queue opens 0 viewer panes", 0, len(viewer_panes()))
+    send_keys(b"\x07")
+    wait_until(lambda: len(history_panes()) == 0)
+'
+}
+
+test_status_daemon_badge_format_and_missing_venv_fallback() {
+  local daemon_script="${REPO_ROOT}/scripts/tmux_status_daemon.sh"
+  assert_true "tmux_status_daemon.sh passes bash -n" bash -n "${daemon_script}"
+  assert_true "tmux_status_daemon.sh NEW_STATUS embeds @notify_unread conditional" \
+    grep -Fq 'NEW_STATUS='\''#{?#{>:#{@notify_unread},0},' "${daemon_script}"
+
+  # Verify tmux evaluates the exact badge snippet extracted from tmux_status_daemon.sh
+  local dir sock badge_fmt out0 out3
+  dir="$(mktemp -d "${TEST_ROOT}/badge_XXXXXX")"
+  sock="${dir}/badge.sock"
+  ACTIVE_SOCKS+=("${sock}")
+  "${TMUX_BIN}" -S "${sock}" -f /dev/null new-session -d -s badge
+  badge_fmt="$(python3 -c '
+import re, sys
+txt = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r"NEW_STATUS='\''([^'\'']+)'\''", txt)
+print(m.group(1) if m else "")
+' "${daemon_script}")"
+  assert_true "extracted non-empty badge format from tmux_status_daemon.sh" \
+    test -n "${badge_fmt}"
+  out0="$("${TMUX_BIN}" -S "${sock}" display-message -p "${badge_fmt}")"
+  assert_eq "" "${out0}" "status badge expands to empty string when @notify_unread unset/0"
+  "${TMUX_BIN}" -S "${sock}" set-option -g @notify_unread 3
+  out3="$("${TMUX_BIN}" -S "${sock}" display-message -p "${badge_fmt}")"
+  assert_true "status badge renders 🔔 3 when @notify_unread == 3" \
+    grep -Fq "🔔 3" <<< "${out3}"
+  "${TMUX_BIN}" -S "${sock}" kill-server 2>/dev/null || true
+
+  # Missing-venv fallback delegates to legacy script with setup hint on stderr
+  local fb_home fb_out fb_err fb_rc=0
+  fb_home="$(make_fake_home "${dir}")"
+  fb_err="${dir}/fallback.err"
+  fb_out="$(HOME="${fb_home}" TMUX_NOTIFY_VENV="/nonexistent/venv_missing" \
+    "${fb_home}/bin/tmux-notify" --print-layout --client-size 120x40 "Fallback" "Works" \
+    2>"${fb_err}")" || fb_rc=$?
+  assert_eq "0" "${fb_rc}" "missing-venv fallback exits 0"
+  assert_true "missing-venv fallback outputs legacy inline layout" \
+    grep -Fq "30 3 inline" <<< "${fb_out}"
+  assert_true "missing-venv fallback outputs body via legacy script" \
+    grep -Fq " Works" <<< "${fb_out}"
+  assert_true "missing-venv fallback prints setup_tmux_notify_venv.sh hint on stderr" \
+    grep -Fq "setup_tmux_notify_venv.sh" "${fb_err}"
+}
+
+test_no_tmux_server_ingest_persists_cleanly_and_popup_mode() {
+  local dir fake_home empty_tmux db_path cfg_path rt_dir rc=0 row_check
+  dir="$(mktemp -d "${TEST_ROOT}/offline_popup_XXXXXX")"
+  fake_home="$(make_fake_home "${dir}")"
+  empty_tmux="${dir}/empty_tmux"
+  mkdir -p "${empty_tmux}"
+  db_path="${dir}/notifications.db"
+  cfg_path="${dir}/config.toml"
+  rt_dir="${dir}/runtime"
+
+  # 1. No tmux server ingest persists cleanly to SQLite and exits 0
+  env -u TMUX -u TMUX_PANE \
+    HOME="${fake_home}" \
+    TMUX_TMPDIR="${empty_tmux}" \
+    TMUX_NOTIFY_VENV="${REAL_VENV}" \
+    TMUX_NOTIFY_DB="${db_path}" \
+    TMUX_NOTIFY_CONFIG="${cfg_path}" \
+    TMUX_NOTIFY_RUNTIME_DIR="${rt_dir}" \
+    "${fake_home}/bin/tmux-notify" "Offline" "Persisted cleanly" || rc=$?
+  assert_eq "0" "${rc}" "no-tmux-server ingest exits 0"
+
+  row_check="$(python3 -c '
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+rows = conn.execute("SELECT title, message, is_archived FROM notifications").fetchall()
+print(len(rows), rows[0][0], rows[0][1], rows[0][2])
+' "${db_path}")"
+  assert_eq "1 Offline Persisted cleanly 0" "${row_check}" "offline notification persisted unarchived"
+
+  # 2. Launch --viewer --popup-mode in isolated tmux PTY pane -> unbound key 'x' exits without archiving
+  local sock="${dir}/popup.sock"
+  ACTIVE_SOCKS+=("${sock}")
+  local py_rc=0 py_out=""
+  py_out="$(python3 - "${TMUX_BIN}" "${fake_home}" "${sock}" "${dir}" "${REAL_VENV}" <<'PYEOF'
+import fcntl
+import os
+import pty
+import select
+import shlex
+import sqlite3
+import struct
+import subprocess
+import sys
+import termios
+import time
+
+tmux_bin, fake_home, sock, case_dir, real_venv = sys.argv[1:6]
+db_path = os.path.join(case_dir, "notifications.db")
+cfg_path = os.path.join(case_dir, "config.toml")
+rt_dir = os.path.join(case_dir, "runtime")
+exit_file = os.path.join(case_dir, "viewer_exit.txt")
+notify_bin = os.path.join(fake_home, "bin", "tmux-notify")
+
+env = os.environ.copy()
+env.pop("TMUX", None)
+env.pop("TMUX_PANE", None)
+env["HOME"] = fake_home
+env["TERM"] = "xterm-256color"
+env["TMUX_NOTIFY_VENV"] = real_venv
+env["TMUX_NOTIFY_DB"] = db_path
+env["TMUX_NOTIFY_CONFIG"] = cfg_path
+env["TMUX_NOTIFY_RUNTIME_DIR"] = rt_dir
+
+def tmux(*args):
+    return subprocess.run([tmux_bin, "-S", sock, *args], capture_output=True, text=True, env=env)
+
+launch_cmd = (
+    f"{shlex.quote(notify_bin)} --viewer --popup-mode; "
+    f"printf '%s' $? > {shlex.quote(exit_file)}.tmp && "
+    f"mv {shlex.quote(exit_file)}.tmp {shlex.quote(exit_file)}; sleep 2"
+)
+
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+client = subprocess.Popen(
+    [tmux_bin, "-S", sock, "-f", "/dev/null", "new-session", "-s", "poptest", launch_cmd],
+    stdin=slave,
+    stdout=slave,
+    stderr=slave,
+    env=env,
+    close_fds=True,
+)
+os.close(slave)
+
+def wait_until(pred, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if select.select([master], [], [], 0.02)[0]:
+            try:
+                os.read(master, 65536)
+            except OSError:
+                pass
+        val = pred()
+        if val:
+            return val
+        time.sleep(0.05)
+    return pred()
+
+try:
+    vdir = os.path.join(rt_dir, "viewers")
+    mounted = wait_until(
+        lambda: (
+            os.path.isdir(vdir)
+            and any(f.isdigit() for f in os.listdir(vdir))
+            and "Offline" in tmux("capture-pane", "-p", "-t", "poptest").stdout
+        )
+    )
+    if not mounted:
+        print("FAIL_MOUNT")
+        sys.exit(1)
+
+    os.write(master, b"x")
+    exited = wait_until(lambda: os.path.exists(exit_file))
+    if not exited:
+        print("FAIL_EXIT")
+        sys.exit(1)
+
+    rc_val = open(exit_file, encoding="utf-8").read().strip()
+    conn = sqlite3.connect(db_path)
+    is_arch = conn.execute("SELECT is_archived FROM notifications WHERE title = 'Offline'").fetchone()[0]
+    print(f"{rc_val} {is_arch}")
+finally:
+    tmux("kill-server")
+    try:
+        client.terminate()
+        client.wait(timeout=2)
+    except Exception:
+        client.kill()
+    try:
+        os.close(master)
+    except OSError:
+        pass
+PYEOF
+)" || py_rc=$?
+  assert_eq "0" "${py_rc}" "popup-mode PTY driver exited 0"
+  assert_eq "0 0" "${py_out}" "popup-mode unbound key x exits 0 without archiving notification"
+}
+
+main() {
+  if ! command -v python3 >/dev/null 2>&1 || ! command -v "${TMUX_BIN}" >/dev/null 2>&1; then
+    echo "FAIL: tmux and python3 are required" >&2
+    return 1
+  fi
+  test_unfocused_floating_pane_above_zoom_and_single_pane_reuse
+  test_window_follow_preserves_zoom_and_zero_fork_when_closed
+  test_prefix_n_toggle_and_enter_select_pane_and_history_pane
+  test_status_daemon_badge_format_and_missing_venv_fallback
+  test_no_tmux_server_ingest_persists_cleanly_and_popup_mode
+  echo "tmux-notify v2 E2E tests (${TMUX_BIN}): ${PASS_COUNT} passed, ${FAIL_COUNT} failed"
+  (( PASS_COUNT > 0 && FAIL_COUNT == 0 ))
+}
+
+main "$@"

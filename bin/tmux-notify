@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# tmux-notify: Persistent Textual notification viewer, SQLite store, and fzf
+# history launcher, with fallback to ~/scripts/tmux-simple-notification if the
+# dedicated virtualenv has not been bootstrapped yet.
+set -euo pipefail
+
+_SELF="${BASH_SOURCE[0]}"
+while [[ -L "${_SELF}" ]]; do
+  _DIR="$(cd "$(dirname "${_SELF}")" && pwd)"
+  _TARGET="$(readlink "${_SELF}")"
+  if [[ "${_TARGET}" == /* ]]; then
+    _SELF="${_TARGET}"
+  else
+    _SELF="${_DIR}/${_TARGET}"
+  fi
+done
+SCRIPT_DIR="$(cd "$(dirname "${_SELF}")" && pwd)"
+BASE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+export TMUX_NOTIFY_SELF_BIN="${SCRIPT_DIR}/tmux-notify"
+
+if [[ "${1:-}" == "--setup" ]]; then
+  exec bash "${BASE_DIR}/scripts/setup_tmux_notify_venv.sh"
+fi
+
+VENV_PY="${TMUX_NOTIFY_VENV:-${HOME}/.local/share/tmux-notify/venv}/bin/python"
+if [[ ! -x "${VENV_PY}" ]]; then
+  echo "tmux-notify: virtualenv not found at '${VENV_PY}'; falling back to legacy popup. Run ~/scripts/setup_tmux_notify_venv.sh (or tmux-notify --setup) to enable the persistent Textual viewer." >&2
+  exec "${BASE_DIR}/scripts/tmux-simple-notification" "$@"
+fi
+
+export PYTHONPATH="${BASE_DIR}/lib${PYTHONPATH:+:${PYTHONPATH}}"
+exec "${VENV_PY}" -m tmux_notify.cli "$@"

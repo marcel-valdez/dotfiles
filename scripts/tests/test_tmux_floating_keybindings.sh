@@ -5,7 +5,7 @@
 # Exercises, on an isolated tmux server (throwaway HOME, private socket, real
 # 120x40 PTY client loaded with worktree .tmux.conf):
 #   1. Parse-time tmux 3.8+ version guard regex truth table & presence in config
-#   2. Unbound Prefix + n / p / b slots and intact Prefix + C-n / C-p
+#   2. Prefix + n (tmux-notify --toggle, not next-window), unbound Prefix + p / b, and intact Prefix + C-n / C-p
 #   3. -T move repeatable 1-cell (C-Arrow) & 10-cell (C-S-Arrow) bindings and
 #      preserved tmux 3.8 built-in -T move bindings
 #   4. Floating-pane movement (1-cell, repeatable chaining without re-pressing
@@ -225,7 +225,9 @@ try:
     # --- Key slots & -T move bindings ---
     prefix_lines = tmux("list-keys", "-T", "prefix").stdout.splitlines()
 
-    check(results, "Prefix + n is unbound", "<unbound>", find_binding(prefix_lines, "prefix", "n") or "<unbound>")
+    n_line = find_binding(prefix_lines, "prefix", "n")
+    check(results, "Prefix + n not bound to next-window", False, "next-window" in n_line)
+    check(results, "Prefix + n bound to tmux-notify --toggle", True, "tmux-notify --toggle" in n_line)
     check(results, "Prefix + p is unbound", "<unbound>", find_binding(prefix_lines, "prefix", "p") or "<unbound>")
     check(results, "Prefix + b is unbound", "<unbound>", find_binding(prefix_lines, "prefix", "b") or "<unbound>")
 
@@ -559,7 +561,7 @@ try:
     prefix_lines = tmux("list-keys", "-T", "prefix").stdout.splitlines()
     n_line = find_binding(prefix_lines, "prefix", "n")
     check(results, "after reload Prefix + n not bound to next-window", False, "next-window" in n_line)
-    check(results, "after reload Prefix + n still unbound", "<unbound>", n_line or "<unbound>")
+    check(results, "after reload Prefix + n still bound to tmux-notify --toggle", True, "tmux-notify --toggle" in n_line)
     check(results, "after reload Prefix + p still unbound", "<unbound>", find_binding(prefix_lines, "prefix", "p") or "<unbound>")
     check(results, "after reload Prefix + b still unbound", "<unbound>", find_binding(prefix_lines, "prefix", "b") or "<unbound>")
 
