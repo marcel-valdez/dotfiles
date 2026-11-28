@@ -41,6 +41,10 @@
 !lib/
 !res/
 !res/*
+!docs/
+!docs/**
+!spec/
+!spec/**
 
 # include the bin folder
 !bin/

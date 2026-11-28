@@ -1,0 +1,436 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Regression tests: ~/.tmux.conf tmux 3.8+ floating-pane keybindings & slots
+# ==============================================================================
+# Exercises, on an isolated tmux server (throwaway HOME, private socket, real
+# 120x40 PTY client loaded with worktree .tmux.conf):
+#   1. Parse-time tmux 3.8+ version guard regex truth table & presence in config
+#   2. Unbound Prefix + n / p / b slots and intact Prefix + C-n / C-p
+#   3. -T move repeatable 1-cell (C-Arrow) & 10-cell (C-S-Arrow) bindings and
+#      preserved tmux 3.8 built-in -T move bindings
+#   4. Floating-pane movement (1-cell, repeatable chaining without re-pressing
+#      Prefix + g, 10-cell, edge movement without corrupting dimensions, and
+#      tiled-pane safety)
+#
+# Usage:
+#   bash scripts/tests/test_tmux_floating_keybindings.sh
+#   TMUX_CONF=/path/to/.tmux.conf bash scripts/tests/test_tmux_floating_keybindings.sh
+# ==============================================================================
+
+set -uo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+TMUX_BIN="${TMUX_BIN:-tmux}"
+TMUX_CONF="${TMUX_CONF:-${REPO_ROOT}/.tmux.conf}"
+PASS_COUNT=0
+FAIL_COUNT=0
+unset TMUX TMUX_PANE
+
+TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/test_tmux_float_keys_XXXXXX")"
+SERVER_SOCK=""
+
+cleanup_suite() {
+  if [[ -n "${SERVER_SOCK}" ]]; then
+    "${TMUX_BIN}" -S "${SERVER_SOCK}" kill-server 2>/dev/null || true
+  fi
+  rm -rf "${TEST_ROOT}" 2>/dev/null || true
+}
+trap cleanup_suite EXIT
+
+assert_eq() {
+  local expected="$1"
+  local actual="$2"
+  local msg="$3"
+  if [[ "${expected}" == "${actual}" ]]; then
+    PASS_COUNT=$((PASS_COUNT + 1))
+  else
+    echo "FAIL: ${msg} (expected='${expected}', actual='${actual}')" >&2
+    FAIL_COUNT=$((FAIL_COUNT + 1))
+  fi
+}
+
+make_fake_home() {
+  mktemp -d "${TEST_ROOT}/home_XXXXXX"
+}
+
+test_version_guard_regex() {
+  local regex expected_line sock home actual ver
+  regex='^(([4-9]|[1-9][0-9]+)\.|3\.([89]|[1-9][0-9]+)|next-3\.([89]|[1-9][0-9]+)|next-[4-9]|master)'
+  expected_line="%if \"#{m/r:${regex},#{version}}\""
+
+  if grep -Fqx "${expected_line}" "${TMUX_CONF}"; then
+    assert_eq "present" "present" "tmux.conf contains exact 3.8+ %if version guard"
+  else
+    assert_eq "present" "missing" "tmux.conf contains exact 3.8+ %if version guard"
+  fi
+
+  home="$(make_fake_home)"
+  sock="${TEST_ROOT}/regex.sock"
+  SERVER_SOCK="${sock}"
+  HOME="${home}" "${TMUX_BIN}" -S "${sock}" -f /dev/null new-session -d -s regex_chk
+
+  for ver in 3.8 3.8a 3.9 3.10 4.0 10.0 next-3.8 next-3.9 next-4.0 master; do
+    HOME="${home}" "${TMUX_BIN}" -S "${sock}" set-option -g @test_ver "${ver}"
+    actual="$(HOME="${home}" "${TMUX_BIN}" -S "${sock}" display-message -p "#{m/r:${regex},#{@test_ver}}")"
+    assert_eq "1" "${actual}" "version guard regex matches ${ver}"
+  done
+
+  for ver in 2.9a 3.0 3.1 3.2a 3.6a 3.7 next-3.7; do
+    HOME="${home}" "${TMUX_BIN}" -S "${sock}" set-option -g @test_ver "${ver}"
+    actual="$(HOME="${home}" "${TMUX_BIN}" -S "${sock}" display-message -p "#{m/r:${regex},#{@test_ver}}")"
+    assert_eq "0" "${actual}" "version guard regex rejects ${ver}"
+  done
+
+  HOME="${home}" "${TMUX_BIN}" -S "${sock}" kill-server 2>/dev/null || true
+  SERVER_SOCK=""
+}
+
+write_driver_helper() {
+  cat > "${TEST_ROOT}/driver.py" <<'PYEOF'
+import fcntl
+import json
+import os
+import pty
+import re
+import select
+import struct
+import subprocess
+import sys
+import termios
+import time
+
+tmux_bin = sys.argv[1]
+tmux_conf = sys.argv[2]
+fake_home = sys.argv[3]
+sock = sys.argv[4]
+
+base_env = os.environ.copy()
+base_env.pop("TMUX", None)
+base_env.pop("TMUX_PANE", None)
+base_env["HOME"] = fake_home
+base_env["TERM"] = "xterm-256color"
+
+
+def tmux(*args):
+  return subprocess.run(
+      [tmux_bin, "-S", sock, *args],
+      capture_output=True,
+      text=True,
+      env=base_env,
+  )
+
+
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+
+client = subprocess.Popen(
+    [tmux_bin, "-S", sock, "-f", tmux_conf, "new-session", "-s", "floattest"],
+    stdin=slave,
+    stdout=slave,
+    stderr=slave,
+    env=base_env,
+    close_fds=True,
+)
+os.close(slave)
+
+
+def drain(duration=0.12) -> str:
+  buf = b""
+  deadline = time.monotonic() + duration
+  while time.monotonic() < deadline:
+    if select.select([master], [], [], 0.02)[0]:
+      try:
+        chunk = os.read(master, 65536)
+      except OSError:
+        break
+      if not chunk:
+        break
+      buf += chunk
+  return re.sub(
+      rb"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07|\x1b[()][AB012]",
+      b" ",
+      buf,
+  ).decode("utf-8", "replace")
+
+
+def send_keys_raw(seq: bytes, wait: float = 0.15) -> str:
+  os.write(master, seq)
+  return drain(wait)
+
+
+def pane_geom(target: str = "floattest") -> tuple[int, int, int, int, int]:
+  r = tmux(
+      "display-message",
+      "-t",
+      target,
+      "-p",
+      "#{pane_floating_flag}|#{pane_left}|#{pane_top}|#{pane_width}|#{pane_height}",
+  )
+  parts = r.stdout.strip().split("|")
+  return tuple(int(p) for p in parts)
+
+
+def show_messages_errors() -> list[str]:
+  r = tmux("show-messages")
+  errs = []
+  for ln in r.stdout.splitlines():
+    low = ln.lower()
+    if "error" in low or "invalid" in low or "unknown" in low or "can't" in low:
+      errs.append(ln.strip())
+  return errs
+
+
+def check(results, name, expected, actual):
+  results.append({"name": name, "expected": str(expected), "actual": str(actual)})
+
+
+try:
+  attached = False
+  for _ in range(80):
+    if tmux("list-clients", "-F", "#{client_tty}").stdout.strip():
+      attached = True
+      break
+    drain(0.05)
+  if not attached:
+    print(json.dumps({"error": "tmux client failed to attach"}))
+    sys.exit(1)
+
+  results = []
+
+  # --- Key slots & -T move bindings ---
+  prefix_lines = tmux("list-keys", "-T", "prefix").stdout.splitlines()
+
+  def find_binding(lines, table, key):
+    pat = re.compile(rf"^bind-key\s+(?:-r\s+)?-T\s+{re.escape(table)}\s+{re.escape(key)}\s+(.*)$")
+    for ln in lines:
+      m = pat.match(ln)
+      if m:
+        return ln
+    return ""
+
+  check(results, "Prefix + n is unbound", "<unbound>", find_binding(prefix_lines, "prefix", "n") or "<unbound>")
+  check(results, "Prefix + p is unbound", "<unbound>", find_binding(prefix_lines, "prefix", "p") or "<unbound>")
+  check(results, "Prefix + b is unbound", "<unbound>", find_binding(prefix_lines, "prefix", "b") or "<unbound>")
+
+  cn_line = find_binding(prefix_lines, "prefix", "C-n")
+  cp_line = find_binding(prefix_lines, "prefix", "C-p")
+  check(results, "Prefix + C-n keeps select-pane -Z -t :.+", True, "select-pane -Z -t :.+" in cn_line)
+  check(results, "Prefix + C-p keeps select-pane -Z -t :.-", True, "select-pane -Z -t :.-" in cp_line)
+
+  move_lines = tmux("list-keys", "-T", "move").stdout.splitlines()
+  expected_move = [
+      ("C-Left", "move-pane -L 1"),
+      ("C-Right", "move-pane -R 1"),
+      ("C-Up", "move-pane -U 1"),
+      ("C-Down", "move-pane -D 1"),
+      ("C-S-Left", "move-pane -L 10"),
+      ("C-S-Right", "move-pane -R 10"),
+      ("C-S-Up", "move-pane -U 10"),
+      ("C-S-Down", "move-pane -D 10"),
+  ]
+  for key, cmd in expected_move:
+    ln = find_binding(move_lines, "move", key)
+    ok = (
+        ln != ""
+        and " -r " in ln
+        and "#{pane_floating_flag}" in ln
+        and cmd in ln
+        and "floating_pane_flag" not in ln
+    )
+    check(results, f"-T move -r {key} registered with {cmd}", True, ok)
+
+  for builtin_key in ("0", "1", "2", "3", "4", "Up", "Down", "Left", "Right"):
+    ln = find_binding(move_lines, "move", builtin_key)
+    check(results, f"-T move built-in {builtin_key} intact", True, ln != "")
+
+  # --- Functional floating-pane move tests ---
+  PREFIX = b"\x01"
+  KEYS = {
+      "C-Up": b"\x1b[1;5A",
+      "C-Down": b"\x1b[1;5B",
+      "C-Right": b"\x1b[1;5C",
+      "C-Left": b"\x1b[1;5D",
+      "C-S-Up": b"\x1b[1;6A",
+      "C-S-Down": b"\x1b[1;6B",
+      "C-S-Right": b"\x1b[1;6C",
+      "C-S-Left": b"\x1b[1;6D",
+  }
+
+  tiled_pane_id = tmux("display-message", "-t", "floattest", "-p", "#{pane_id}").stdout.strip()
+  tmux("new-pane", "-t", "floattest", "-X", "40", "-Y", "15", "-x", "30", "-y", "10")
+  drain(0.15)
+  float_pane_id = tmux("display-message", "-t", "floattest", "-p", "#{pane_id}").stdout.strip()
+
+  fl, init_l, init_t, init_w, init_h = pane_geom("floattest")
+  check(results, "created floating pane has pane_floating_flag == 1", 1, fl)
+
+  # 1. Repeatable chaining: Prefix + g, C-Right, then C-Right again WITHOUT Prefix + g
+  send_keys_raw(PREFIX + b"g")
+  send_keys_raw(KEYS["C-Right"])
+  send_keys_raw(KEYS["C-Right"])
+  check(
+      results,
+      "Prefix + g then repeatable C-Right x2 shifts left by +2",
+      (1, init_l + 2, init_t, init_w, init_h),
+      pane_geom("floattest"),
+  )
+
+  # Exit repeat-time cleanly before next Prefix + g sequence
+  time.sleep(1.15)
+
+  # 2. 1-cell C-Left, C-Up, C-Down (repeatable inside single Prefix + g)
+  send_keys_raw(PREFIX + b"g")
+  send_keys_raw(KEYS["C-Left"])
+  check(
+      results,
+      "Prefix + g then C-Left shifts left by -1",
+      (1, init_l + 1, init_t, init_w, init_h),
+      pane_geom("floattest"),
+  )
+  send_keys_raw(KEYS["C-Up"])
+  check(
+      results,
+      "repeatable C-Up shifts top by -1",
+      (1, init_l + 1, init_t - 1, init_w, init_h),
+      pane_geom("floattest"),
+  )
+  send_keys_raw(KEYS["C-Down"])
+  check(
+      results,
+      "repeatable C-Down shifts top by +1",
+      (1, init_l + 1, init_t, init_w, init_h),
+      pane_geom("floattest"),
+  )
+
+  time.sleep(1.15)
+
+  # 3. 10-cell C-S-Right, C-S-Down, C-S-Left, C-S-Up
+  cur_l, cur_t = init_l + 1, init_t
+  send_keys_raw(PREFIX + b"g")
+  send_keys_raw(KEYS["C-S-Right"])
+  check(
+      results,
+      "Prefix + g then C-S-Right shifts left by +10",
+      (1, cur_l + 10, cur_t, init_w, init_h),
+      pane_geom("floattest"),
+  )
+  send_keys_raw(KEYS["C-S-Down"])
+  check(
+      results,
+      "repeatable C-S-Down shifts top by +10",
+      (1, cur_l + 10, cur_t + 10, init_w, init_h),
+      pane_geom("floattest"),
+  )
+  send_keys_raw(KEYS["C-S-Left"])
+  check(
+      results,
+      "repeatable C-S-Left shifts left by -10",
+      (1, cur_l, cur_t + 10, init_w, init_h),
+      pane_geom("floattest"),
+  )
+  send_keys_raw(KEYS["C-S-Up"])
+  check(
+      results,
+      "repeatable C-S-Up shifts top by -10",
+      (1, cur_l, cur_t, init_w, init_h),
+      pane_geom("floattest"),
+  )
+
+  time.sleep(1.15)
+
+  # 4. Left-edge boundary move: move-pane -X 2 -Y 2 -> C-S-Left
+  # Note: tmux 3.8 shifts pane_left cleanly past 0 (-7) without error or dimension changes.
+  tmux("move-pane", "-t", float_pane_id, "-X", "2", "-Y", "2")
+  drain(0.1)
+  edge_fl, edge_l, edge_t, edge_w, edge_h = pane_geom(float_pane_id)
+  check(results, "move-pane -X 2 -Y 2 positions near left edge", (1, 3, 3, init_w, init_h), (edge_fl, edge_l, edge_t, edge_w, edge_h))
+  send_keys_raw(PREFIX + b"g")
+  send_keys_raw(KEYS["C-S-Left"])
+  after_edge = pane_geom(float_pane_id)
+  check(
+      results,
+      "C-S-Left near left edge keeps pane floating and dimensions intact",
+      (1, True, 3, init_w, init_h),
+      (after_edge[0], after_edge[1] <= 1, after_edge[2], after_edge[3], after_edge[4]),
+  )
+  send_keys_raw(KEYS["C-S-Right"])
+  check(
+      results,
+      "C-S-Right after left-edge move restores pane_left == 3",
+      (1, 3, 3, init_w, init_h),
+      pane_geom(float_pane_id),
+  )
+
+  time.sleep(1.15)
+
+  # 5. Tiled-pane safety: focus tiled pane, send Prefix + g then C-Right
+  tmux("select-pane", "-t", tiled_pane_id)
+  drain(0.1)
+  tiled_before = pane_geom(tiled_pane_id)
+  send_keys_raw(PREFIX + b"g")
+  send_keys_raw(KEYS["C-Right"])
+  tiled_after = pane_geom(tiled_pane_id)
+  check(results, "tiled pane stays tiled after Prefix + g C-Right", 0, tiled_after[0])
+  check(results, "tiled pane geometry unchanged after Prefix + g C-Right", tiled_before, tiled_after)
+  check(results, "no tmux errors logged in show-messages", [], show_messages_errors())
+
+  print(json.dumps({"results": results}))
+finally:
+  tmux("kill-server")
+  try:
+    client.terminate()
+    client.wait(timeout=2)
+  except Exception:
+    client.kill()
+  try:
+    os.close(master)
+  except OSError:
+    pass
+PYEOF
+}
+
+test_key_slots_and_floating_move() {
+  local home sock output parsed name expected actual
+  home="$(make_fake_home)"
+  sock="${TEST_ROOT}/float_keys.sock"
+  SERVER_SOCK="${sock}"
+
+  output="$(python3 "${TEST_ROOT}/driver.py" "${TMUX_BIN}" "${TMUX_CONF}" "${home}" "${sock}")"
+  if [[ -z "${output}" ]]; then
+    assert_eq "json output" "" "driver produced output"
+    return
+  fi
+
+  parsed="$(python3 -c '
+import json, sys
+data = json.loads(sys.stdin.read())
+if "error" in data:
+    err = data["error"]
+    print(f"driver error\tok\t{err}")
+    sys.exit(0)
+for r in data["results"]:
+    name, expected, actual = r["name"], r["expected"], r["actual"]
+    print(f"{name}\t{expected}\t{actual}")
+' <<< "${output}")"
+
+  while IFS=$'\t' read -r name expected actual; do
+    assert_eq "${expected}" "${actual}" "${name}"
+  done <<< "${parsed}"
+
+  "${TMUX_BIN}" -S "${sock}" kill-server 2>/dev/null || true
+  SERVER_SOCK=""
+}
+
+main() {
+  if ! command -v python3 >/dev/null 2>&1 || ! command -v "${TMUX_BIN}" >/dev/null 2>&1; then
+    echo "FAIL: tmux and python3 are required" >&2
+    return 1
+  fi
+  test_version_guard_regex
+  write_driver_helper
+  test_key_slots_and_floating_move
+  echo "tmux floating keybinding tests (${TMUX_BIN}): ${PASS_COUNT} passed, ${FAIL_COUNT} failed"
+  (( PASS_COUNT > 0 && FAIL_COUNT == 0 ))
+}
+
+main "$@"
