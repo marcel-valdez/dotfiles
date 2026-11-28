@@ -72,13 +72,13 @@ def test_auto_archive_24h_and_hard_retention_90d_and_max_entries(tmp_path: Path)
     old = store2.insert("25h", "x", now=base - 25 * 3600)
     cur = store2.insert("1h", "x", now=base - 3600)
     arch2, pruned2 = store2.apply_retention(now=base)
-    assert arch2 == 1
+    assert arch2 == 0  # already archived at cur's insert when old hit exactly 24h
     assert pruned2 == 0
     assert [n.id for n in store2.list_active(now=base)] == [cur.id]
     old_loaded = store2.get(old.id)
     assert old_loaded is not None
     assert old_loaded.is_archived is True
-    assert old_loaded.archived_at == base
+    assert old_loaded.archived_at == base - 3600
 
     # Verify age pruning count after 90 days:
     arch3, pruned3 = store2.apply_retention(now=base + 91 * 86400)
@@ -97,6 +97,82 @@ def test_auto_archive_disabled_when_zero(tmp_path: Path) -> None:
     archived_cnt, pruned_cnt = store.apply_retention(now=base)
     assert (archived_cnt, pruned_cnt) == (0, 0)
     assert [n.id for n in store.list_active(now=base)] == [old.id]
+
+
+def test_retention_exact_boundaries(tmp_path: Path) -> None:
+    store = NotificationStore(
+        tmp_path / "bounds.db",
+        RetentionConfig(auto_archive_hours=24, max_age_days=90, max_entries=100),
+    )
+    base = 10_000_000.0
+    just_over_90d = store.insert("over90d", "x", now=base - 90 * 86400 - 1.0)
+    exact_90d = store.insert("exact90d", "x", now=base - 90 * 86400)
+    exact_24h = store.insert("exact24h", "x", now=base - 24 * 3600)
+    under_24h = store.insert("under24h", "x", now=base - 24 * 3600 + 1.0)
+
+    archived_cnt, pruned_cnt = store.apply_retention(now=base)
+    assert archived_cnt == 1  # exact_24h newly archived (older 90d items archived on earlier inserts)
+    assert pruned_cnt == 1  # just_over_90d
+
+    assert store.get(just_over_90d.id) is None
+    exact_90d_row = store.get(exact_90d.id)
+    exact_24h_row = store.get(exact_24h.id)
+    under_24h_row = store.get(under_24h.id)
+    assert exact_90d_row is not None and exact_90d_row.is_archived is True
+    assert exact_24h_row is not None and exact_24h_row.is_archived is True
+    assert exact_24h_row.archived_at == base
+    assert under_24h_row is not None and under_24h_row.is_archived is False
+
+
+def test_list_all_sort_tiebreak_across_states_and_query_paths_apply_retention(
+    tmp_path: Path,
+) -> None:
+    base = 10_000_000.0
+
+    # list_all sorts strictly by created_at DESC, id DESC regardless of read/archived state.
+    sort_store = NotificationStore(
+        tmp_path / "sort.db", RetentionConfig(24, 90, 2000)
+    )
+    a = sort_store.insert("A", "m", now=base)
+    b = sort_store.insert("B", "m", now=base)
+    c = sort_store.insert("C", "m", now=base)
+    d = sort_store.insert("D", "m", now=base + 10.0)
+    sort_store.mark_read(a.id, now=base + 20.0)
+    sort_store.archive(b.id, now=base + 20.0)
+    sort_store.mark_read(d.id, now=base + 20.0)
+    sort_store.archive(d.id, now=base + 20.0)
+    assert [n.id for n in sort_store.list_all(now=base + 30.0)] == [
+        d.id,
+        c.id,
+        b.id,
+        a.id,
+    ]
+
+    # list_active(now) applies retention without calling apply_retention(now) first.
+    s_active = NotificationStore(
+        tmp_path / "q_active.db", RetentionConfig(24, 90, 100)
+    )
+    s_active.insert("old", "x", now=base - 24 * 3600)
+    fresh_a = s_active.insert("fresh", "x", now=base - 60)
+    assert [n.id for n in s_active.list_active(now=base)] == [fresh_a.id]
+
+    # list_all(now) applies retention without calling apply_retention(now) first.
+    s_all = NotificationStore(
+        tmp_path / "q_all.db", RetentionConfig(24, 90, 100)
+    )
+    s_all.insert("expired", "x", now=base - 90 * 86400 - 1.0)
+    exact_24 = s_all.insert("exact24", "x", now=base - 24 * 3600)
+    all_rows = s_all.list_all(now=base)
+    assert [n.id for n in all_rows] == [exact_24.id]
+    assert all_rows[0].is_archived is True
+
+    # unread_count(now) applies retention without calling apply_retention(now) first.
+    s_unread = NotificationStore(
+        tmp_path / "q_unread.db", RetentionConfig(24, 90, 100)
+    )
+    s_unread.insert("aged", "x", now=base - 24 * 3600)
+    s_unread.insert("fresh_unread", "x", now=base - 60)
+    assert s_unread.unread_count(now=base) == 1
 
 
 def test_delete_ids_any_state_and_delete_archived_only(tmp_path: Path) -> None:

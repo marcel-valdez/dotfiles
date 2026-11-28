@@ -169,7 +169,7 @@ class NotificationStore:
                 """
                 UPDATE notifications
                 SET is_archived = 1, archived_at = ?
-                WHERE is_archived = 0 AND created_at < ?
+                WHERE is_archived = 0 AND created_at <= ?
                 """,
                 (ts, archive_cutoff),
             )
