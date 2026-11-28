@@ -782,7 +782,7 @@ class TmuxController:
         if is_floating_supported(version):
             active_win = self._active_window_id()
             self._launch_floating_pane(
-                [self_bin, "--history"],
+                [self_bin, "--history", "--inline"],
                 target_window=active_win or None,
                 focus=True,
                 width=w,
@@ -793,7 +793,7 @@ class TmuxController:
             return
 
         self._launch_popup(
-            [self_bin, "--history"],
+            [self_bin, "--history", "--inline"],
             width=w,
             height=h,
             title="Notification History",
