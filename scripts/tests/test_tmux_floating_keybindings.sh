@@ -11,6 +11,9 @@
 #   4. Floating-pane movement (1-cell, repeatable chaining without re-pressing
 #      Prefix + g, 10-cell, edge movement without corrupting dimensions, and
 #      tiled-pane safety)
+#   5. Floating-pane border resize bindings (Prefix + C-Arrow / C-S-Arrow),
+#      functional resize on all 4 borders, min-size clamp, tiled-pane safety,
+#      and idempotent config reload
 #
 # Usage:
 #   bash scripts/tests/test_tmux_floating_keybindings.sh
@@ -103,6 +106,7 @@ tmux_bin = sys.argv[1]
 tmux_conf = sys.argv[2]
 fake_home = sys.argv[3]
 sock = sys.argv[4]
+mode = sys.argv[5] if len(sys.argv) > 5 else "move"
 
 base_env = os.environ.copy()
 base_env.pop("TMUX", None)
@@ -197,9 +201,6 @@ try:
 
   results = []
 
-  # --- Key slots & -T move bindings ---
-  prefix_lines = tmux("list-keys", "-T", "prefix").stdout.splitlines()
-
   def find_binding(lines, table, key):
     pat = re.compile(rf"^bind-key\s+(?:-r\s+)?-T\s+{re.escape(table)}\s+{re.escape(key)}\s+(.*)$")
     for ln in lines:
@@ -208,42 +209,6 @@ try:
         return ln
     return ""
 
-  check(results, "Prefix + n is unbound", "<unbound>", find_binding(prefix_lines, "prefix", "n") or "<unbound>")
-  check(results, "Prefix + p is unbound", "<unbound>", find_binding(prefix_lines, "prefix", "p") or "<unbound>")
-  check(results, "Prefix + b is unbound", "<unbound>", find_binding(prefix_lines, "prefix", "b") or "<unbound>")
-
-  cn_line = find_binding(prefix_lines, "prefix", "C-n")
-  cp_line = find_binding(prefix_lines, "prefix", "C-p")
-  check(results, "Prefix + C-n keeps select-pane -Z -t :.+", True, "select-pane -Z -t :.+" in cn_line)
-  check(results, "Prefix + C-p keeps select-pane -Z -t :.-", True, "select-pane -Z -t :.-" in cp_line)
-
-  move_lines = tmux("list-keys", "-T", "move").stdout.splitlines()
-  expected_move = [
-      ("C-Left", "move-pane -L 1"),
-      ("C-Right", "move-pane -R 1"),
-      ("C-Up", "move-pane -U 1"),
-      ("C-Down", "move-pane -D 1"),
-      ("C-S-Left", "move-pane -L 10"),
-      ("C-S-Right", "move-pane -R 10"),
-      ("C-S-Up", "move-pane -U 10"),
-      ("C-S-Down", "move-pane -D 10"),
-  ]
-  for key, cmd in expected_move:
-    ln = find_binding(move_lines, "move", key)
-    ok = (
-        ln != ""
-        and " -r " in ln
-        and "#{pane_floating_flag}" in ln
-        and cmd in ln
-        and "floating_pane_flag" not in ln
-    )
-    check(results, f"-T move -r {key} registered with {cmd}", True, ok)
-
-  for builtin_key in ("0", "1", "2", "3", "4", "Up", "Down", "Left", "Right"):
-    ln = find_binding(move_lines, "move", builtin_key)
-    check(results, f"-T move built-in {builtin_key} intact", True, ln != "")
-
-  # --- Functional floating-pane move tests ---
   PREFIX = b"\x01"
   KEYS = {
       "C-Up": b"\x1b[1;5A",
@@ -256,123 +221,369 @@ try:
       "C-S-Left": b"\x1b[1;6D",
   }
 
-  tiled_pane_id = tmux("display-message", "-t", "floattest", "-p", "#{pane_id}").stdout.strip()
-  tmux("new-pane", "-t", "floattest", "-X", "40", "-Y", "15", "-x", "30", "-y", "10")
-  drain(0.15)
-  float_pane_id = tmux("display-message", "-t", "floattest", "-p", "#{pane_id}").stdout.strip()
+  if mode == "move":
+    # --- Key slots & -T move bindings ---
+    prefix_lines = tmux("list-keys", "-T", "prefix").stdout.splitlines()
 
-  fl, init_l, init_t, init_w, init_h = pane_geom("floattest")
-  check(results, "created floating pane has pane_floating_flag == 1", 1, fl)
+    check(results, "Prefix + n is unbound", "<unbound>", find_binding(prefix_lines, "prefix", "n") or "<unbound>")
+    check(results, "Prefix + p is unbound", "<unbound>", find_binding(prefix_lines, "prefix", "p") or "<unbound>")
+    check(results, "Prefix + b is unbound", "<unbound>", find_binding(prefix_lines, "prefix", "b") or "<unbound>")
 
-  # 1. Repeatable chaining: Prefix + g, C-Right, then C-Right again WITHOUT Prefix + g
-  send_keys_raw(PREFIX + b"g")
-  send_keys_raw(KEYS["C-Right"])
-  send_keys_raw(KEYS["C-Right"])
-  check(
-      results,
-      "Prefix + g then repeatable C-Right x2 shifts left by +2",
-      (1, init_l + 2, init_t, init_w, init_h),
-      pane_geom("floattest"),
-  )
+    cn_line = find_binding(prefix_lines, "prefix", "C-n")
+    cp_line = find_binding(prefix_lines, "prefix", "C-p")
+    check(results, "Prefix + C-n keeps select-pane -Z -t :.+", True, "select-pane -Z -t :.+" in cn_line)
+    check(results, "Prefix + C-p keeps select-pane -Z -t :.-", True, "select-pane -Z -t :.-" in cp_line)
 
-  # Exit repeat-time cleanly before next Prefix + g sequence
-  time.sleep(1.15)
+    move_lines = tmux("list-keys", "-T", "move").stdout.splitlines()
+    expected_move = [
+        ("C-Left", "move-pane -L 1"),
+        ("C-Right", "move-pane -R 1"),
+        ("C-Up", "move-pane -U 1"),
+        ("C-Down", "move-pane -D 1"),
+        ("C-S-Left", "move-pane -L 10"),
+        ("C-S-Right", "move-pane -R 10"),
+        ("C-S-Up", "move-pane -U 10"),
+        ("C-S-Down", "move-pane -D 10"),
+    ]
+    for key, cmd in expected_move:
+      ln = find_binding(move_lines, "move", key)
+      ok = (
+          ln != ""
+          and " -r " in ln
+          and "#{pane_floating_flag}" in ln
+          and cmd in ln
+          and "floating_pane_flag" not in ln
+      )
+      check(results, f"-T move -r {key} registered with {cmd}", True, ok)
 
-  # 2. 1-cell C-Left, C-Up, C-Down (repeatable inside single Prefix + g)
-  send_keys_raw(PREFIX + b"g")
-  send_keys_raw(KEYS["C-Left"])
-  check(
-      results,
-      "Prefix + g then C-Left shifts left by -1",
-      (1, init_l + 1, init_t, init_w, init_h),
-      pane_geom("floattest"),
-  )
-  send_keys_raw(KEYS["C-Up"])
-  check(
-      results,
-      "repeatable C-Up shifts top by -1",
-      (1, init_l + 1, init_t - 1, init_w, init_h),
-      pane_geom("floattest"),
-  )
-  send_keys_raw(KEYS["C-Down"])
-  check(
-      results,
-      "repeatable C-Down shifts top by +1",
-      (1, init_l + 1, init_t, init_w, init_h),
-      pane_geom("floattest"),
-  )
+    for builtin_key in ("0", "1", "2", "3", "4", "Up", "Down", "Left", "Right"):
+      ln = find_binding(move_lines, "move", builtin_key)
+      check(results, f"-T move built-in {builtin_key} intact", True, ln != "")
 
-  time.sleep(1.15)
+    # --- Functional floating-pane move tests ---
+    tiled_pane_id = tmux("display-message", "-t", "floattest", "-p", "#{pane_id}").stdout.strip()
+    tmux("new-pane", "-t", "floattest", "-X", "40", "-Y", "15", "-x", "30", "-y", "10")
+    drain(0.15)
+    float_pane_id = tmux("display-message", "-t", "floattest", "-p", "#{pane_id}").stdout.strip()
 
-  # 3. 10-cell C-S-Right, C-S-Down, C-S-Left, C-S-Up
-  cur_l, cur_t = init_l + 1, init_t
-  send_keys_raw(PREFIX + b"g")
-  send_keys_raw(KEYS["C-S-Right"])
-  check(
-      results,
-      "Prefix + g then C-S-Right shifts left by +10",
-      (1, cur_l + 10, cur_t, init_w, init_h),
-      pane_geom("floattest"),
-  )
-  send_keys_raw(KEYS["C-S-Down"])
-  check(
-      results,
-      "repeatable C-S-Down shifts top by +10",
-      (1, cur_l + 10, cur_t + 10, init_w, init_h),
-      pane_geom("floattest"),
-  )
-  send_keys_raw(KEYS["C-S-Left"])
-  check(
-      results,
-      "repeatable C-S-Left shifts left by -10",
-      (1, cur_l, cur_t + 10, init_w, init_h),
-      pane_geom("floattest"),
-  )
-  send_keys_raw(KEYS["C-S-Up"])
-  check(
-      results,
-      "repeatable C-S-Up shifts top by -10",
-      (1, cur_l, cur_t, init_w, init_h),
-      pane_geom("floattest"),
-  )
+    fl, init_l, init_t, init_w, init_h = pane_geom("floattest")
+    check(results, "created floating pane has pane_floating_flag == 1", 1, fl)
 
-  time.sleep(1.15)
+    # 1. Repeatable chaining: Prefix + g, C-Right, then C-Right again WITHOUT Prefix + g
+    send_keys_raw(PREFIX + b"g")
+    send_keys_raw(KEYS["C-Right"])
+    send_keys_raw(KEYS["C-Right"])
+    check(
+        results,
+        "Prefix + g then repeatable C-Right x2 shifts left by +2",
+        (1, init_l + 2, init_t, init_w, init_h),
+        pane_geom("floattest"),
+    )
 
-  # 4. Left-edge boundary move: move-pane -X 2 -Y 2 -> C-S-Left
-  # Note: tmux 3.8 shifts pane_left cleanly past 0 (-7) without error or dimension changes.
-  tmux("move-pane", "-t", float_pane_id, "-X", "2", "-Y", "2")
-  drain(0.1)
-  edge_fl, edge_l, edge_t, edge_w, edge_h = pane_geom(float_pane_id)
-  check(results, "move-pane -X 2 -Y 2 positions near left edge", (1, 3, 3, init_w, init_h), (edge_fl, edge_l, edge_t, edge_w, edge_h))
-  send_keys_raw(PREFIX + b"g")
-  send_keys_raw(KEYS["C-S-Left"])
-  after_edge = pane_geom(float_pane_id)
-  check(
-      results,
-      "C-S-Left near left edge keeps pane floating and dimensions intact",
-      (1, True, 3, init_w, init_h),
-      (after_edge[0], after_edge[1] <= 1, after_edge[2], after_edge[3], after_edge[4]),
-  )
-  send_keys_raw(KEYS["C-S-Right"])
-  check(
-      results,
-      "C-S-Right after left-edge move restores pane_left == 3",
-      (1, 3, 3, init_w, init_h),
-      pane_geom(float_pane_id),
-  )
+    # Exit repeat-time cleanly before next Prefix + g sequence
+    time.sleep(1.15)
 
-  time.sleep(1.15)
+    # 2. 1-cell C-Left, C-Up, C-Down (repeatable inside single Prefix + g)
+    send_keys_raw(PREFIX + b"g")
+    send_keys_raw(KEYS["C-Left"])
+    check(
+        results,
+        "Prefix + g then C-Left shifts left by -1",
+        (1, init_l + 1, init_t, init_w, init_h),
+        pane_geom("floattest"),
+    )
+    send_keys_raw(KEYS["C-Up"])
+    check(
+        results,
+        "repeatable C-Up shifts top by -1",
+        (1, init_l + 1, init_t - 1, init_w, init_h),
+        pane_geom("floattest"),
+    )
+    send_keys_raw(KEYS["C-Down"])
+    check(
+        results,
+        "repeatable C-Down shifts top by +1",
+        (1, init_l + 1, init_t, init_w, init_h),
+        pane_geom("floattest"),
+    )
 
-  # 5. Tiled-pane safety: focus tiled pane, send Prefix + g then C-Right
-  tmux("select-pane", "-t", tiled_pane_id)
-  drain(0.1)
-  tiled_before = pane_geom(tiled_pane_id)
-  send_keys_raw(PREFIX + b"g")
-  send_keys_raw(KEYS["C-Right"])
-  tiled_after = pane_geom(tiled_pane_id)
-  check(results, "tiled pane stays tiled after Prefix + g C-Right", 0, tiled_after[0])
-  check(results, "tiled pane geometry unchanged after Prefix + g C-Right", tiled_before, tiled_after)
-  check(results, "no tmux errors logged in show-messages", [], show_messages_errors())
+    time.sleep(1.15)
+
+    # 3. 10-cell C-S-Right, C-S-Down, C-S-Left, C-S-Up
+    cur_l, cur_t = init_l + 1, init_t
+    send_keys_raw(PREFIX + b"g")
+    send_keys_raw(KEYS["C-S-Right"])
+    check(
+        results,
+        "Prefix + g then C-S-Right shifts left by +10",
+        (1, cur_l + 10, cur_t, init_w, init_h),
+        pane_geom("floattest"),
+    )
+    send_keys_raw(KEYS["C-S-Down"])
+    check(
+        results,
+        "repeatable C-S-Down shifts top by +10",
+        (1, cur_l + 10, cur_t + 10, init_w, init_h),
+        pane_geom("floattest"),
+    )
+    send_keys_raw(KEYS["C-S-Left"])
+    check(
+        results,
+        "repeatable C-S-Left shifts left by -10",
+        (1, cur_l, cur_t + 10, init_w, init_h),
+        pane_geom("floattest"),
+    )
+    send_keys_raw(KEYS["C-S-Up"])
+    check(
+        results,
+        "repeatable C-S-Up shifts top by -10",
+        (1, cur_l, cur_t, init_w, init_h),
+        pane_geom("floattest"),
+    )
+
+    time.sleep(1.15)
+
+    # 4. Left-edge boundary move: move-pane -X 2 -Y 2 -> C-S-Left
+    # Note: tmux 3.8 shifts pane_left cleanly past 0 (-7) without error or dimension changes.
+    tmux("move-pane", "-t", float_pane_id, "-X", "2", "-Y", "2")
+    drain(0.1)
+    edge_fl, edge_l, edge_t, edge_w, edge_h = pane_geom(float_pane_id)
+    check(results, "move-pane -X 2 -Y 2 positions near left edge", (1, 3, 3, init_w, init_h), (edge_fl, edge_l, edge_t, edge_w, edge_h))
+    send_keys_raw(PREFIX + b"g")
+    send_keys_raw(KEYS["C-S-Left"])
+    after_edge = pane_geom(float_pane_id)
+    check(
+        results,
+        "C-S-Left near left edge keeps pane floating and dimensions intact",
+        (1, True, 3, init_w, init_h),
+        (after_edge[0], after_edge[1] <= 1, after_edge[2], after_edge[3], after_edge[4]),
+    )
+    send_keys_raw(KEYS["C-S-Right"])
+    check(
+        results,
+        "C-S-Right after left-edge move restores pane_left == 3",
+        (1, 3, 3, init_w, init_h),
+        pane_geom(float_pane_id),
+    )
+
+    time.sleep(1.15)
+
+    # 5. Tiled-pane safety: focus tiled pane, send Prefix + g then C-Right
+    tmux("select-pane", "-t", tiled_pane_id)
+    drain(0.1)
+    tiled_before = pane_geom(tiled_pane_id)
+    send_keys_raw(PREFIX + b"g")
+    send_keys_raw(KEYS["C-Right"])
+    tiled_after = pane_geom(tiled_pane_id)
+    check(results, "tiled pane stays tiled after Prefix + g C-Right", 0, tiled_after[0])
+    check(results, "tiled pane geometry unchanged after Prefix + g C-Right", tiled_before, tiled_after)
+    check(results, "no tmux errors logged in show-messages", [], show_messages_errors())
+
+  elif mode == "resize":
+    tmux("new-pane", "-t", "floattest", "-X", "40", "-Y", "15", "-x", "30", "-y", "10")
+    drain(0.15)
+    fl, init_l, init_t, init_w, init_h = pane_geom("floattest")
+    check(results, "resize test floating pane created", (1, 41, 16, 28, 8), (fl, init_l, init_t, init_w, init_h))
+
+    # 1. Right/bottom via Prefix + C-Right (x2 repeatable)
+    send_keys_raw(PREFIX + KEYS["C-Right"])
+    send_keys_raw(KEYS["C-Right"])
+    check(
+        results,
+        "Prefix + C-Right x2 expands right border by +2",
+        (1, init_l, init_t, init_w + 2, init_h),
+        pane_geom("floattest"),
+    )
+    time.sleep(1.15)
+
+    # 2. Prefix + C-Left (x2 repeatable) — regression check for tmux 3.8 floating_pane_flag bug
+    send_keys_raw(PREFIX + KEYS["C-Left"])
+    send_keys_raw(KEYS["C-Left"])
+    check(
+        results,
+        "Prefix + C-Left x2 shrinks right border back to init_w",
+        (1, init_l, init_t, init_w, init_h),
+        pane_geom("floattest"),
+    )
+    time.sleep(1.15)
+
+    # 3. Prefix + C-Down (x2 repeatable)
+    send_keys_raw(PREFIX + KEYS["C-Down"])
+    send_keys_raw(KEYS["C-Down"])
+    check(
+        results,
+        "Prefix + C-Down x2 expands bottom border by +2",
+        (1, init_l, init_t, init_w, init_h + 2),
+        pane_geom("floattest"),
+    )
+    time.sleep(1.15)
+
+    # 4. Prefix + C-Up (x2 repeatable)
+    send_keys_raw(PREFIX + KEYS["C-Up"])
+    send_keys_raw(KEYS["C-Up"])
+    check(
+        results,
+        "Prefix + C-Up x2 shrinks bottom border back to init_h",
+        (1, init_l, init_t, init_w, init_h),
+        pane_geom("floattest"),
+    )
+    time.sleep(1.15)
+
+    # 5. Left/top via Prefix + C-S-Left (x2 repeatable)
+    send_keys_raw(PREFIX + KEYS["C-S-Left"])
+    send_keys_raw(KEYS["C-S-Left"])
+    g = pane_geom("floattest")
+    check(
+        results,
+        "Prefix + C-S-Left x2 expands left border by -2 while keeping right edge constant",
+        (1, init_l - 2, init_t, init_w + 2, init_h, init_l + init_w),
+        (*g, g[1] + g[3]),
+    )
+    time.sleep(1.15)
+
+    # 6. Prefix + C-S-Right (x2 repeatable)
+    send_keys_raw(PREFIX + KEYS["C-S-Right"])
+    send_keys_raw(KEYS["C-S-Right"])
+    g = pane_geom("floattest")
+    check(
+        results,
+        "Prefix + C-S-Right x2 shrinks left border back while keeping right edge constant",
+        (1, init_l, init_t, init_w, init_h, init_l + init_w),
+        (*g, g[1] + g[3]),
+    )
+    time.sleep(1.15)
+
+    # 7. Prefix + C-S-Up (x2 repeatable)
+    send_keys_raw(PREFIX + KEYS["C-S-Up"])
+    send_keys_raw(KEYS["C-S-Up"])
+    g = pane_geom("floattest")
+    check(
+        results,
+        "Prefix + C-S-Up x2 expands top border by -2 while keeping bottom edge constant",
+        (1, init_l, init_t - 2, init_w, init_h + 2, init_t + init_h),
+        (*g, g[2] + g[4]),
+    )
+    time.sleep(1.15)
+
+    # 8. Prefix + C-S-Down (x2 repeatable)
+    send_keys_raw(PREFIX + KEYS["C-S-Down"])
+    send_keys_raw(KEYS["C-S-Down"])
+    g = pane_geom("floattest")
+    check(
+        results,
+        "Prefix + C-S-Down x2 shrinks top border back while keeping bottom edge constant",
+        (1, init_l, init_t, init_w, init_h, init_t + init_h),
+        (*g, g[2] + g[4]),
+    )
+    check(results, "no tmux errors logged in show-messages (resize)", [], show_messages_errors())
+
+  elif mode == "clamp_tiled_reload":
+    # 1. Min-size shrink clamp: small floating pane (-x 6 -y 4), Prefix + C-S-Right 10x
+    tmux("new-pane", "-t", "floattest", "-X", "40", "-Y", "15", "-x", "6", "-y", "4")
+    drain(0.15)
+    small_pane_id = tmux("display-message", "-t", "floattest", "-p", "#{pane_id}").stdout.strip()
+    s_fl, s_l, s_t, s_w, s_h = pane_geom(small_pane_id)
+    check(results, "small floating pane created", 1, s_fl)
+
+    send_keys_raw(PREFIX + KEYS["C-S-Right"], wait=0.05)
+    for _ in range(4):
+      send_keys_raw(KEYS["C-S-Right"], wait=0.05)
+    time.sleep(1.15)
+    send_keys_raw(PREFIX + KEYS["C-S-Right"], wait=0.05)
+    for _ in range(4):
+      send_keys_raw(KEYS["C-S-Right"], wait=0.05)
+    drain(0.1)
+
+    exists_rc = tmux("display-message", "-t", small_pane_id, "-p", "#{pane_id}").returncode
+    check(results, "small floating pane still exists after 10x C-S-Right", 0, exists_rc)
+    a_fl, a_l, a_t, a_w, a_h = pane_geom(small_pane_id)
+    check(results, "small floating pane stays floating after shrink clamp", 1, a_fl)
+    check(results, "small floating pane right edge unchanged after shrink clamp", s_l + s_w, a_l + a_w)
+    check(results, "small floating pane width >= 1 after shrink clamp", True, a_w >= 1)
+
+    tmux("kill-pane", "-t", small_pane_id)
+    drain(0.1)
+
+    # 2. Tiled pane safety: split horizontally into 2 tiled panes, focus left pane
+    left_tiled_id = tmux("display-message", "-t", "floattest", "-p", "#{pane_id}").stdout.strip()
+    tmux("split-window", "-h", "-t", "floattest")
+    tmux("select-pane", "-t", left_tiled_id)
+    drain(0.1)
+    t_fl, t_l, t_t, t_w, t_h = pane_geom(left_tiled_id)
+    check(results, "left tiled pane has pane_floating_flag == 0", 0, t_fl)
+
+    time.sleep(1.15)
+    send_keys_raw(PREFIX + KEYS["C-Right"])
+    check(
+        results,
+        "tiled pane Prefix + C-Right increases width by 1",
+        (0, t_l, t_t, t_w + 1, t_h),
+        pane_geom(left_tiled_id),
+    )
+    time.sleep(1.15)
+
+    send_keys_raw(PREFIX + KEYS["C-Left"])
+    check(
+        results,
+        "tiled pane Prefix + C-Left restores original width",
+        (0, t_l, t_t, t_w, t_h),
+        pane_geom(left_tiled_id),
+    )
+    time.sleep(1.15)
+
+    send_keys_raw(PREFIX + KEYS["C-S-Left"])
+    check(
+        results,
+        "tiled pane Prefix + C-S-Left leaves geometry unchanged and tiled",
+        (0, t_l, t_t, t_w, t_h),
+        pane_geom(left_tiled_id),
+    )
+    time.sleep(1.15)
+
+    send_keys_raw(PREFIX + KEYS["C-S-Up"])
+    check(
+        results,
+        "tiled pane Prefix + C-S-Up leaves geometry unchanged and tiled",
+        (0, t_l, t_t, t_w, t_h),
+        pane_geom(left_tiled_id),
+    )
+
+    # 3. Idempotent reload: source-file tmux_conf twice
+    r1 = tmux("source-file", tmux_conf)
+    r2 = tmux("source-file", tmux_conf)
+    check(results, "first source-file exits 0", 0, r1.returncode)
+    check(results, "first source-file produces zero stderr", "", r1.stderr.strip())
+    check(results, "second source-file exits 0", 0, r2.returncode)
+    check(results, "second source-file produces zero stderr", "", r2.stderr.strip())
+
+    prefix_lines = tmux("list-keys", "-T", "prefix").stdout.splitlines()
+    n_line = find_binding(prefix_lines, "prefix", "n")
+    check(results, "after reload Prefix + n not bound to next-window", False, "next-window" in n_line)
+    check(results, "after reload Prefix + n still unbound", "<unbound>", n_line or "<unbound>")
+    check(results, "after reload Prefix + p still unbound", "<unbound>", find_binding(prefix_lines, "prefix", "p") or "<unbound>")
+    check(results, "after reload Prefix + b still unbound", "<unbound>", find_binding(prefix_lines, "prefix", "b") or "<unbound>")
+
+    csl_line = find_binding(prefix_lines, "prefix", "C-S-Left")
+    check(
+        results,
+        "after reload Prefix + C-S-Left still bound with pane_floating_flag",
+        True,
+        csl_line != "" and "#{pane_floating_flag}" in csl_line and "resize-pane -L 1" in csl_line,
+    )
+
+    move_lines = tmux("list-keys", "-T", "move").stdout.splitlines()
+    mcl_line = find_binding(move_lines, "move", "C-Left")
+    check(
+        results,
+        "after reload -T move C-Left still bound with pane_floating_flag",
+        True,
+        mcl_line != "" and "#{pane_floating_flag}" in mcl_line and "move-pane -L 1" in mcl_line,
+    )
+    check(results, "no tmux errors logged in show-messages (clamp_tiled_reload)", [], show_messages_errors())
+
+  else:
+    print(json.dumps({"error": f"unknown mode: {mode}"}))
+    sys.exit(1)
 
   print(json.dumps({"results": results}))
 finally:
@@ -389,18 +600,24 @@ finally:
 PYEOF
 }
 
-test_key_slots_and_floating_move() {
-  local home sock output parsed name expected actual
+run_driver_scenario() {
+  local mode="$1"
+  local home sock output parsed name expected actual driver_rc parse_rc
   home="$(make_fake_home)"
-  sock="${TEST_ROOT}/float_keys.sock"
+  sock="${TEST_ROOT}/float_${mode}.sock"
   SERVER_SOCK="${sock}"
 
-  output="$(python3 "${TEST_ROOT}/driver.py" "${TMUX_BIN}" "${TMUX_CONF}" "${home}" "${sock}")"
+  driver_rc=0
+  output="$(python3 "${TEST_ROOT}/driver.py" "${TMUX_BIN}" "${TMUX_CONF}" "${home}" "${sock}" "${mode}")" || driver_rc=$?
+  assert_eq "0" "${driver_rc}" "driver.py (${mode}) exited 0"
   if [[ -z "${output}" ]]; then
-    assert_eq "json output" "" "driver produced output"
+    assert_eq "non-empty json output" "" "driver.py (${mode}) produced output"
+    "${TMUX_BIN}" -S "${sock}" kill-server 2>/dev/null || true
+    SERVER_SOCK=""
     return
   fi
 
+  parse_rc=0
   parsed="$(python3 -c '
 import json, sys
 data = json.loads(sys.stdin.read())
@@ -411,14 +628,75 @@ if "error" in data:
 for r in data["results"]:
     name, expected, actual = r["name"], r["expected"], r["actual"]
     print(f"{name}\t{expected}\t{actual}")
-' <<< "${output}")"
+' <<< "${output}")" || parse_rc=$?
+  assert_eq "0" "${parse_rc}" "driver.py (${mode}) JSON parsed cleanly"
 
-  while IFS=$'\t' read -r name expected actual; do
-    assert_eq "${expected}" "${actual}" "${name}"
-  done <<< "${parsed}"
+  if [[ -z "${parsed}" ]]; then
+    assert_eq "non-empty parsed results" "" "driver.py (${mode}) produced check results"
+  else
+    while IFS=$'\t' read -r name expected actual; do
+      assert_eq "${expected}" "${actual}" "${name}"
+    done <<< "${parsed}"
+  fi
 
   "${TMUX_BIN}" -S "${sock}" kill-server 2>/dev/null || true
   SERVER_SOCK=""
+}
+
+test_key_slots_and_floating_move() {
+  run_driver_scenario "move"
+}
+
+check_prefix_resize_binding() {
+  local prefix_keys="$1"
+  local key="$2"
+  local require_flag="$3"
+  local expect_cmd1="$4"
+  local expect_cmd2="${5:-}"
+  local line=""
+
+  line="$(printf '%s\n' "${prefix_keys}" | grep -E "^bind-key[[:space:]]+-r[[:space:]]+-T[[:space:]]+prefix[[:space:]]+${key}[[:space:]]+" | head -n 1 || true)"
+  assert_eq "present" "$( [[ -n "${line}" ]] && echo present || echo missing )" "-T prefix -r ${key} is bound"
+  if [[ -z "${line}" ]]; then
+    return
+  fi
+  if [[ "${require_flag}" == "yes" ]]; then
+    assert_eq "yes" "$( [[ "${line}" == *'#{pane_floating_flag}'* ]] && echo yes || echo no )" "-T prefix ${key} uses #{pane_floating_flag}"
+    assert_eq "no" "$( [[ "${line}" == *'floating_pane_flag'* ]] && echo yes || echo no )" "-T prefix ${key} does not use floating_pane_flag"
+  fi
+  assert_eq "yes" "$( [[ "${line}" == *"${expect_cmd1}"* ]] && echo yes || echo no )" "-T prefix ${key} contains ${expect_cmd1}"
+  if [[ -n "${expect_cmd2}" ]]; then
+    assert_eq "yes" "$( [[ "${line}" == *"${expect_cmd2}"* ]] && echo yes || echo no )" "-T prefix ${key} contains ${expect_cmd2}"
+  fi
+}
+
+test_resize_bindings_installed() {
+  local home sock prefix_keys
+  home="$(make_fake_home)"
+  sock="${TEST_ROOT}/resize_keys.sock"
+  SERVER_SOCK="${sock}"
+  HOME="${home}" "${TMUX_BIN}" -S "${sock}" -f "${TMUX_CONF}" new-session -d -s resize_keys
+  prefix_keys="$(HOME="${home}" "${TMUX_BIN}" -S "${sock}" list-keys -T prefix)"
+
+  check_prefix_resize_binding "${prefix_keys}" "C-Left"    "yes" "resize-pane -R -1" "resize-pane -L 1"
+  check_prefix_resize_binding "${prefix_keys}" "C-Right"   "no"  "resize-pane -R 1"
+  check_prefix_resize_binding "${prefix_keys}" "C-Up"      "yes" "resize-pane -D -1" "resize-pane -U 1"
+  check_prefix_resize_binding "${prefix_keys}" "C-Down"    "no"  "resize-pane -D 1"
+  check_prefix_resize_binding "${prefix_keys}" "C-S-Left"  "yes" "resize-pane -L 1"
+  check_prefix_resize_binding "${prefix_keys}" "C-S-Right" "yes" "resize-pane -L -1"
+  check_prefix_resize_binding "${prefix_keys}" "C-S-Up"    "yes" "resize-pane -U 1"
+  check_prefix_resize_binding "${prefix_keys}" "C-S-Down"  "yes" "resize-pane -U -1"
+
+  HOME="${home}" "${TMUX_BIN}" -S "${sock}" kill-server 2>/dev/null || true
+  SERVER_SOCK=""
+}
+
+test_floating_pane_right_bottom_and_left_top_resize() {
+  run_driver_scenario "resize"
+}
+
+test_resize_min_clamp_tiled_safety_and_idempotent_reload() {
+  run_driver_scenario "clamp_tiled_reload"
 }
 
 main() {
@@ -429,6 +707,9 @@ main() {
   test_version_guard_regex
   write_driver_helper
   test_key_slots_and_floating_move
+  test_resize_bindings_installed
+  test_floating_pane_right_bottom_and_left_top_resize
+  test_resize_min_clamp_tiled_safety_and_idempotent_reload
   echo "tmux floating keybinding tests (${TMUX_BIN}): ${PASS_COUNT} passed, ${FAIL_COUNT} failed"
   (( PASS_COUNT > 0 && FAIL_COUNT == 0 ))
 }
