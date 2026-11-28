@@ -18,7 +18,11 @@ case $- in
       *) return;;
 esac
 
-if [[ "${DISPLAY}" ]]; then
+# Only tweak the keymap of a *local* Linux X session. Never do it over SSH X11
+# forwarding or on macOS: there DISPLAY is XQuartz, which advertises placeholder
+# XKB names ("base"/"empty"/"empty"), so setxkbmap would replace its keymap with
+# an empty one and kill keyboard input in every X11 window.
+if [[ "${DISPLAY}" && -z "${SSH_CONNECTION}" && "${OSTYPE}" != darwin* ]]; then
     if type setxkbmap &>/dev/null; then
         setxkbmap -option terminate:ctrl_alt_bksp
     fi
