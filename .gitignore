@@ -41,10 +41,16 @@
 !lib/tmux_notify/tests/
 !lib/tmux_notify/tests/*.py
 **/__pycache__/
+# Design docs ported from main_ubuntu, allowlisted per directory rather than
+# docs/** and spec/** so anything else under ~/docs or ~/spec stays ignored.
 !docs/
-!docs/**
+!docs/intent/
+!docs/intent/*.md
+!docs/superpowers/
+!docs/superpowers/plans/
+!docs/superpowers/plans/*.md
 !spec/
-!spec/**
+!spec/*.md
 
 # In order to unignore a set of files under a directory:
 # 1. unignore the directory
