@@ -9,8 +9,12 @@ import os
 from pathlib import Path
 import re
 import sys
-import tomllib
-from typing import Any, TypeGuard
+from typing import TYPE_CHECKING, Any
+
+from tmux_notify._compat import DATACLASS_SLOTS, tomllib
+
+if TYPE_CHECKING:
+    from typing import TypeGuard  # Python 3.10+; annotations are lazy.
 
 VALID_POSITIONS: frozenset[str] = frozenset(
     {"top-right", "top-left", "bottom-right", "bottom-left", "centre"}
@@ -20,7 +24,7 @@ _PERCENT_RE = re.compile(r"^([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*%$")
 _INT_RE = re.compile(r"^[+-]?\d+$")
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, **DATACLASS_SLOTS)
 class BehaviorConfig:
     """Behavior toggles for the notification viewer and status badge."""
 
@@ -31,7 +35,7 @@ class BehaviorConfig:
     show_status_badge: bool = True
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, **DATACLASS_SLOTS)
 class GeometryConfig:
     """Pane placement and dimension preferences."""
 
@@ -44,7 +48,7 @@ class GeometryConfig:
     history_height: str | int = "85%"
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, **DATACLASS_SLOTS)
 class RetentionConfig:
     """Auto-archiving and hard retention limits."""
 
@@ -53,7 +57,7 @@ class RetentionConfig:
     max_entries: int = 2000
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, **DATACLASS_SLOTS)
 class KeysConfig:
     """Key bindings for the Textual viewer and fzf history browser."""
 
@@ -72,7 +76,7 @@ class KeysConfig:
     history_delete_archived: str = "shift-delete"
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, **DATACLASS_SLOTS)
 class NotifyConfig:
     """Top-level resolved configuration and runtime paths."""
 

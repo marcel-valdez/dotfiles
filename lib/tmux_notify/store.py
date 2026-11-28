@@ -10,6 +10,7 @@ import sqlite3
 import time
 from typing import TypeVar
 
+from tmux_notify._compat import DATACLASS_SLOTS
 from tmux_notify.config import RetentionConfig
 from tmux_notify.sanitize import sanitize_text, sanitize_title
 
@@ -46,7 +47,7 @@ _SQLITE_BUSY_TIMEOUT_MS = 5000
 _DELETE_CHUNK_SIZE = 500
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, **DATACLASS_SLOTS)
 class Notification:
     """Stored notification record."""
 

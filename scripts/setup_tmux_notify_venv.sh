@@ -17,10 +17,16 @@ if [[ ! -x "${VENV_DIR}/bin/python" ]]; then
 fi
 
 "${VENV_DIR}/bin/pip" install --quiet --upgrade pip
-"${VENV_DIR}/bin/pip" install --quiet textual pytest pytest-asyncio
+# tomli backports tomllib (stdlib from 3.11) for macOS /usr/bin/python3 (3.9).
+"${VENV_DIR}/bin/pip" install --quiet textual pytest pytest-asyncio \
+  'tomli; python_version < "3.11"'
 
 "${VENV_DIR}/bin/python" -c '
 import importlib.metadata as md
-for pkg in ("textual", "rich", "pytest", "pytest-asyncio"):
+import sys
+pkgs = ["textual", "rich", "pytest", "pytest-asyncio"]
+if sys.version_info < (3, 11):
+    pkgs.append("tomli")
+for pkg in pkgs:
     print(f"{pkg}=={md.version(pkg)}")
 '

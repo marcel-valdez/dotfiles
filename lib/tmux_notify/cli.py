@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 
+from tmux_notify._compat import DATACLASS_SLOTS
 from tmux_notify.config import load_config
 from tmux_notify.store import NotificationStore
 from tmux_notify.tmux_ctl import TmuxController
@@ -29,7 +30,7 @@ _CONTROL_MODES: dict[str, str] = {
 }
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, **DATACLASS_SLOTS)
 class _ParsedArgs:
     mode: str | None
     popup_mode: bool

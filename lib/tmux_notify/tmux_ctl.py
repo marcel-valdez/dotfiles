@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 from typing import Any
 
+from tmux_notify._compat import DATACLASS_SLOTS
 from tmux_notify.config import NotifyConfig, resolve_dimension
 
 # Exact parity with .tmux.conf 3.8+ %if version guard.
@@ -31,7 +32,7 @@ def is_floating_supported(version_str: str) -> bool:
     return bool(_FLOATING_VERSION_RE.match(version_str.strip()))
 
 
-@dataclass(slots=True)
+@dataclass(**DATACLASS_SLOTS)
 class ViewerUIState:
     """Transient viewer UI state preserved across window-follow transitions."""
 
@@ -41,7 +42,7 @@ class ViewerUIState:
     saved_geometry: tuple[int, int, int, int] | None = None
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, **DATACLASS_SLOTS)
 class _CmdResult:
     returncode: int
     stdout: str = ""
