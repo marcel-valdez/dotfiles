@@ -1,4 +1,5 @@
 {
+    "global": { "check_for_updates_on_startup": false },
     "machine_specific": { "krbn-cc9f6323-805c-400d-94d3-7f594f54ac89": { "external_editor_path": "/Applications/Emacs.app" } },
     "profiles": [
         {
