@@ -5,6 +5,7 @@ Design documents for features of these dotfiles, one folder per feature.
 | Feature | What it covers | Start here |
 |---|---|---|
 | [tmux-notify](tmux-notify/) | tmux 3.8+ floating-pane keybindings and the tmux-notify notification system (SQLite store, Textual viewer, fzf history) | [spec/capability-map.md](tmux-notify/spec/capability-map.md) |
+| [tmux-mode-hints](tmux-mode-hints/) | Repeat-mode and key-table `display-message` guiding hints, ble.sh `vbell` message styling, and `display-message` caveats | [README.md](tmux-mode-hints/README.md) |
 
 ## Layout
 
