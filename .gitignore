@@ -46,10 +46,9 @@
 **/__pycache__/
 !res/
 !res/*
-!docs/
-!docs/**
-!spec/
-!spec/**
+# Per-feature design docs (intent, plans, specs); see .artifacts/README.md.
+!.artifacts/
+!.artifacts/**
 
 # include the bin folder
 !bin/
