@@ -62,6 +62,7 @@ function log_debug() {
 }
 
 function tmux_attach_or_create_initial_session() {
+  log_debug "tmux binary: $(type -p tmux)"
   local _tmux=tmux
   type tmx2 &>/dev/null && _tmux=tmx2
 
@@ -269,6 +270,14 @@ alias l='ls -CF'
 # alias alert='notify-send --urgency=low -i "$([ ${?} = 0 ] && echo terminal || echo error)" "$(history|tail -n1|sed -e '\''s/^\s*[0-9]\+\s*//;s/[;&|]\s*alert$//'\'')"'
 
 # Path additions
+
+if [ -d "/usr/local/bin" ]; then
+  case ":${PATH}:" in
+    *":/usr/local/bin:"*) ;;
+    *) export PATH="/usr/local/bin:${PATH}" ;;
+  esac
+fi
+
 # Homebrew: macOS only
 if [[ "${OSTYPE}" == darwin* && -d "${HOME}/homebrew" ]]; then
   export PATH="${HOME}/homebrew/bin:${HOME}/homebrew/sbin:${PATH}"
@@ -296,8 +305,10 @@ fi
 
 export PAGER="less -R"
 if command -v batcat &>/dev/null; then
+  export MANROFFOPT="-c"
   export MANPAGER="sh -c 'col -bx | batcat -l man -p'"
 elif command -v bat &>/dev/null; then
+  export MANROFFOPT="-c"
   export MANPAGER="sh -c 'col -bx | bat -l man -p'"
 fi
 

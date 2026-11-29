@@ -28,6 +28,12 @@ else
   # command line, and therefore don't need to execute .bashrc
 
   # Instructions required even when not in bash shell
+  if [ -d "/usr/local/bin" ]; then
+    case ":${PATH}:" in
+      *":/usr/local/bin:"*) ;;
+      *) export PATH="/usr/local/bin:${PATH}" ;;
+    esac
+  fi
 
   # Homebrew: macOS only (POSIX tests, since non-bash shells such as dash run this)
   if [ "$(uname -s)" = Darwin ] && [ -d "${HOME}/homebrew" ]; then
@@ -37,7 +43,7 @@ else
   if [ "$(uname -s)" = Darwin ] && [ -d "/opt/homebrew" ]; then
     export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:${PATH}"
   fi
-  
+
   if [ -d "${HOME}/bin" ]; then
     export PATH="${PATH}:${HOME}/bin"
   fi
