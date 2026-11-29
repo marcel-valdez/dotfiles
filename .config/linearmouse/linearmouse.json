@@ -1,5 +1,5 @@
 {
-  "$schema" : "https:\/\/schema.linearmouse.app\/0.12.0",
+  "$schema" : "https:\/\/schema.linearmouse.app\/0.13.0",
   "schemes" : [
     {
       "if" : {
@@ -113,6 +113,9 @@
         "acceleration" : 0.5,
         "disableAcceleration" : false,
         "hardwareDPI" : 900
+      },
+      "scrolling" : {
+        "reverse" : true
       }
     },
     {
@@ -142,8 +145,83 @@
         "acceleration" : {
           "vertical" : 0.5
         },
+        "reverse" : {
+          "vertical" : true
+        },
         "speed" : {
           "vertical" : 0
+        }
+      }
+    },
+    {
+      "if" : {
+        "device" : {
+          "category" : "mouse",
+          "productID" : "0x27db",
+          "productName" : "Glove80 Left",
+          "serialNumber" : "moergo.com:GLV80-A83D1B22912AD52F",
+          "vendorID" : "0x16c0"
+        }
+      },
+      "scrolling" : {
+        "reverse" : false
+      }
+    },
+    {
+      "if" : {
+        "device" : {
+          "category" : "mouse",
+          "productID" : "0x54a3",
+          "productName" : "Trackball Nano",
+          "vendorID" : "0x5043"
+        }
+      },
+      "pointer" : {
+        "acceleration" : 1.5
+      }
+    },
+    {
+      "if" : {
+        "device" : {
+          "category" : "mouse",
+          "productID" : "0x4974",
+          "productName" : "ErgoDox EZ",
+          "vendorID" : "0x3297"
+        }
+      },
+      "pointer" : {
+        "acceleration" : 2
+      },
+      "scrolling" : {
+        "acceleration" : {
+          "vertical" : 1
+        },
+        "distance" : {
+          "vertical" : 1
+        },
+        "smoothed" : {
+          "vertical" : {
+            "enabled" : false
+          }
+        },
+        "speed" : {
+          "vertical" : 0
+        }
+      }
+    },
+    {
+      "if" : {
+        "device" : {
+          "category" : "mouse",
+          "productID" : "0x27da",
+          "productName" : "Karabiner DriverKit VirtualHIDPointing 1.8.0",
+          "serialNumber" : "pqrs.org:Karabiner-DriverKit-VirtualHIDPointing",
+          "vendorID" : "0x16c0"
+        }
+      },
+      "scrolling" : {
+        "reverse" : {
+          "horizontal" : true
         }
       }
     }
