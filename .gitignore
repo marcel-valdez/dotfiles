@@ -152,6 +152,7 @@ scripts/tests/test_monitor_supermixer_asrf_cutover.py
 !.config/kitty/macos_session.conf
 !.config/kitty/os-macos.conf
 !.config/kitty/jetski_sidebar_watcher.py
+!.config/kitty/ssh.conf
 # Machine-local kitty overrides: only the commented template is tracked (added
 # with `git add -f`); local edits stay out of commits via --skip-worktree.
 .config/kitty/local.conf
