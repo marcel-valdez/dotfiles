@@ -14,8 +14,9 @@
 #   5. Floating-pane border resize bindings (Prefix + C-Arrow / C-S-Arrow),
 #      functional resize on all 4 borders, min-size clamp, tiled-pane safety,
 #      and idempotent config reload
-#   6. tmux <3.8 (the gMac's 3.7b): the %if guard skips every floating-pane
-#      binding and hook while Prefix + n / p / C-n / C-p still apply
+#   6. tmux <3.8 (e.g. 3.7b, the gMac's tmux before Homebrew's 3.8): the %if
+#      guard skips every floating-pane binding and hook, C-Arrows fall back to
+#      plain resize-pane, and Prefix + n / p / C-n / C-p still apply
 #
 # Scenarios 2-5 run on tmux 3.8+ and scenario 6 on older tmux, so each run
 # covers one set; point TMUX_BIN at the other tmux for the rest.
@@ -23,7 +24,7 @@
 # Usage:
 #   bash scripts/tests/test_tmux_floating_keybindings.sh
 #   TMUX_CONF=/path/to/.tmux.conf bash scripts/tests/test_tmux_floating_keybindings.sh
-#   TMUX_BIN=/path/to/tmux-3.8 bash scripts/tests/test_tmux_floating_keybindings.sh
+#   TMUX_BIN=/path/to/tmux-3.7b bash scripts/tests/test_tmux_floating_keybindings.sh
 # ==============================================================================
 
 set -uo pipefail

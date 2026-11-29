@@ -9,15 +9,16 @@
 #      --history floating pane, and archive-all auto-close
 #   4. Zero-cost status daemon badge format + missing-venv legacy fallback
 #   5. No-tmux-server SQLite ingest persistence + --popup-mode any-key dismiss
-#   6. tmux <3.8 (the gMac's 3.7b): display-popup viewer reuse via SIGUSR1,
-#      Prefix + n reopen, archive-all close, and history popup when empty
+#   6. tmux <3.8 (e.g. 3.7b, the gMac's tmux before Homebrew's 3.8):
+#      display-popup viewer reuse via SIGUSR1, Prefix + n reopen, archive-all
+#      close, and history popup when empty
 #
 # Scenarios 1-3 run on tmux 3.8+ (floating panes) and scenario 6 on older tmux,
 # so each run covers one set; point TMUX_BIN at the other tmux for the rest.
 #
 # Usage:
 #   bash scripts/tests/test_tmux_notify_v2.sh
-#   TMUX_BIN=/path/to/tmux-3.8 bash scripts/tests/test_tmux_notify_v2.sh
+#   TMUX_BIN=/path/to/tmux-3.7b bash scripts/tests/test_tmux_notify_v2.sh
 # ==============================================================================
 
 set -uo pipefail
@@ -782,7 +783,7 @@ PYEOF
     grep -Fq -- "--CustomDashTitle|Part1 Part2|%16" <<< "${rows}"
 }
 
-# tmux <3.8 (the gMac ships 3.7b) shows the viewer in a display-popup. tmux
+# tmux <3.8 (e.g. 3.7b) shows the viewer in a display-popup. tmux
 # cannot capture popup contents, so this reads what the popup draws on the PTY
 # client. The second notify must find the live viewer through its PID file
 # (checked with `ps` on macOS, which has no /proc) and wake it with SIGUSR1
@@ -861,8 +862,8 @@ test_pre38_popup_viewer_reuse_and_prefix_n() {
 }
 
 # macOS callers outside a login shell (launchd agents, GUI apps) can run with
-# launchd's PATH=/usr/bin:/bin, which misses the gMac's /usr/local/bin/tmux. A
-# stub tmux in the fake ~/bin stands in for it.
+# launchd's PATH=/usr/bin:/bin, which misses Homebrew's /opt/homebrew/bin/tmux.
+# A stub tmux in the fake ~/bin stands in for it.
 test_macos_minimal_path_still_reaches_tmux() {
   if [[ "$(uname -s)" != "Darwin" ]]; then
     echo "SKIP: minimal-PATH tmux lookup check is macOS-only" >&2

@@ -48,8 +48,8 @@ if [[ ! -x "${VENV_PY}" ]]; then
 fi
 
 # macOS callers outside a login shell (launchd agents, GUI apps) can run with
-# launchd's PATH=/usr/bin:/bin:/usr/sbin:/sbin, which misses the gMac's
-# /usr/local/bin/tmux and ~/bin/fzf. Append the usual bin dirs that are missing,
+# launchd's PATH=/usr/bin:/bin:/usr/sbin:/sbin, which misses Homebrew's tmux
+# (/opt/homebrew/bin) and ~/bin/fzf. Append the usual bin dirs that are missing,
 # after the caller's own entries (the legacy script splices the same dirs).
 if [[ "${OSTYPE:-}" == darwin* ]]; then
   for _bin_dir in "${HOME}/bin" /usr/local/bin /opt/homebrew/bin; do
