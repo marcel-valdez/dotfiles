@@ -190,15 +190,27 @@ if ! declare -F os::timeout >/dev/null 2>&1; then
     local secs="${duration%s}"
     "$@" <&0 &
     local cmd_pid=$!
+    # Same watcher as os::timeout in os_compat.sh: kills and reaps its sleep
+    # when cancelled rather than leaving it running for ${secs}.
     (
-      sleep "${secs}"
-      kill -TERM "${cmd_pid}" 2>/dev/null || true
+      fired=0
+      trap 'kill $(jobs -p) 2>/dev/null; wait; exit $(( fired ? 124 : 0 ))' TERM
+      sleep "${secs}" &
+      wait $!
+      if kill -0 "${cmd_pid}" 2>/dev/null; then
+        fired=1
+        kill -TERM "${cmd_pid}" 2>/dev/null || true
+        exit 124
+      fi
     ) </dev/null >/dev/null 2>&1 &
     local watcher_pid=$!
-    local rc=0
+    local rc=0 watcher_rc=0
     wait "${cmd_pid}" 2>/dev/null || rc=$?
     kill -TERM "${watcher_pid}" 2>/dev/null || true
-    wait "${watcher_pid}" 2>/dev/null || true
+    wait "${watcher_pid}" 2>/dev/null || watcher_rc=$?
+    if (( watcher_rc == 124 )); then
+      return 124
+    fi
     return "${rc}"
   }
 fi

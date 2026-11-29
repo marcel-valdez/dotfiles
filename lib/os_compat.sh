@@ -495,18 +495,33 @@ os::timeout() {
   local secs="${duration%s}"
   "$@" <&0 &
   local cmd_pid=$!
+  # Pure-bash fallback (stock macOS has neither binary). The watcher keeps no
+  # handle on the caller's stdio, so a $(...) or pipe reading this function's
+  # output is not held open after the command exits, and when cancelled it
+  # kills and reaps its own sleep instead of leaving it running for ${secs}.
+  # `jobs -p` (not a PID variable) finds the sleep even if the TERM arrives
+  # between starting it and recording its PID. (Bash 3.2 can still wait out
+  # the sleep when a builtin finishes before the watcher has set its trap.)
   (
-    sleep "${secs}"
+    fired=0
+    trap 'kill $(jobs -p) 2>/dev/null; wait; exit $(( fired ? 124 : 0 ))' TERM
+    sleep "${secs}" &
+    wait $!
     if kill -0 "${cmd_pid}" 2>/dev/null; then
+      fired=1
       kill -TERM "${cmd_pid}" 2>/dev/null || true
+      exit 124
     fi
-  ) &
+  ) </dev/null >/dev/null 2>&1 &
   local watcher_pid=$!
-  local rc=0
+  local rc=0 watcher_rc=0
   wait "${cmd_pid}" 2>/dev/null || rc=$?
   kill -TERM "${watcher_pid}" 2>/dev/null || true
-  wait "${watcher_pid}" 2>/dev/null || true
-  return ${rc}
+  wait "${watcher_pid}" 2>/dev/null || watcher_rc=$?
+  if (( watcher_rc == 124 )); then
+    return 124
+  fi
+  return "${rc}"
 }
 
 #######################################

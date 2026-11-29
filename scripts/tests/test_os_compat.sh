@@ -463,6 +463,59 @@ test_flock_mkdir_fallback_when_flock_absent() {
   rm -rf "${lock_dir}"
 }
 
+# Runs os::timeout with GNU timeout/gtimeout hidden, i.e. its pure-bash
+# fallback (the only path on stock macOS). Call it only inside ( ) or $( ) so
+# the command() override does not leak into later tests.
+timeout_fallback() {
+  command() {
+    if [[ "${1:-}" == "-v" && ( "${2:-}" == "timeout" || "${2:-}" == "gtimeout" ) ]]; then
+      return 1
+    fi
+    builtin command "$@"
+  }
+  os::timeout "$@"
+}
+
+test_timeout_fallback_releases_caller_stdout() {
+  local start out elapsed
+  start=${SECONDS}
+  out="$(timeout_fallback 5s printf 'done')"
+  elapsed=$((SECONDS - start))
+  assert_eq "done" "${out}" "os::timeout fallback passes the command's output through"
+  assert_true "os::timeout fallback returns before its 5s watcher expires (took ${elapsed}s)" \
+    test "${elapsed}" -lt 3
+}
+
+test_timeout_fallback_reaps_its_sleep() {
+  local i leftover=""
+  ( timeout_fallback 6.25s true ) >/dev/null
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    leftover="$(pgrep -f '^sleep 6\.25$' || true)"
+    [[ -z "${leftover}" ]] && break
+    sleep 0.1
+  done
+  assert_eq "" "${leftover}" "os::timeout fallback leaves no orphaned watcher sleep"
+}
+
+test_timeout_fallback_times_out_with_124() {
+  local start elapsed rc=0
+  start=${SECONDS}
+  ( timeout_fallback 1s sleep 7.5 ) || rc=$?
+  elapsed=$((SECONDS - start))
+  assert_eq "124" "${rc}" "os::timeout fallback returns 124 on timeout, like GNU timeout"
+  assert_true "os::timeout fallback stops the command at its deadline (took ${elapsed}s)" \
+    test "${elapsed}" -lt 4
+  assert_eq "" "$(pgrep -f '^sleep 7\.5$' || true)" "os::timeout fallback kills the timed-out command"
+}
+
+test_timeout_fallback_passes_exit_code_and_stdin() {
+  local rc=0
+  ( timeout_fallback 5s sh -c 'exit 3' ) || rc=$?
+  assert_eq "3" "${rc}" "os::timeout fallback returns the command's exit code"
+  assert_eq "piped" "$(printf 'piped' | timeout_fallback 5s cat)" \
+    "os::timeout fallback forwards stdin to the command"
+}
+
 test_cpu_count_darwin_mock_and_linux() {
   sysctl() {
     [[ "$*" == "-n hw.activecpu" ]] && echo "15"
@@ -610,6 +663,10 @@ test_pid_is_uninterruptible_darwin_mock
 test_is_mounted_and_unmount_lazy_darwin_mock
 test_play_audio_darwin_afplay_mock
 test_flock_mkdir_fallback_when_flock_absent
+test_timeout_fallback_releases_caller_stdout
+test_timeout_fallback_reaps_its_sleep
+test_timeout_fallback_times_out_with_124
+test_timeout_fallback_passes_exit_code_and_stdin
 test_cpu_count_darwin_mock_and_linux
 test_load_averages_darwin_mock_and_linux_proc
 test_memory_used_total_mb_darwin_vm_stat_mock
