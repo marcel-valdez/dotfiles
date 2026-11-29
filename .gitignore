@@ -89,6 +89,7 @@ bin/hg
 bin/jetski-emacs-bridge
 bin/jetski_sidebar.par
 bin/jetski_tmux.par
+bin/mule-tui
 bin/pt
 bin/sync_notes
 bin/vcstool
