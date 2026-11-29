@@ -1,4 +1,4 @@
-;;; package --- Summary
+;;; marcel-macros.el --- Summary  -*- lexical-binding: t; -*-
 ;;; Core macros with custom functions for unique emacs behavior.
 
 ;;; Commentary:

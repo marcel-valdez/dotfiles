@@ -1,5 +1,4 @@
-
-;;; .emacs --- Summary
+;;; .emacs --- Summary  -*- lexical-binding: t; -*-
 ;;; Commentary:
 ;;; This is a sensible configuration for my home computer
 

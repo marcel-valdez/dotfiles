@@ -1,3 +1,4 @@
+;;; tail-buffer.el --- Follow buffer tails  -*- lexical-binding: t; -*-
 ;; buffer-tail
 ;; Written by elbeardmorez
 ;; Copied from stackoverflow (http://stackoverflow.com/a/6341139/10771)
