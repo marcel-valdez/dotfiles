@@ -6,10 +6,10 @@
 # 120x40 PTY client loaded with worktree .tmux.conf):
 #   1. Parse-time tmux 3.8+ version guard regex truth table & presence in config
 #   2. Prefix + n (tmux-notify --toggle, not next-window), unbound Prefix + p / b, and intact Prefix + C-n / C-p
-#   3. -T move repeatable 1-cell (C-Arrow) & 10-cell (C-S-Arrow) bindings and
+#   3. -T move repeatable 10-cell (C-Arrow) & 1-cell (C-S-Arrow) bindings and
 #      preserved tmux 3.8 built-in -T move bindings
-#   4. Floating-pane movement (1-cell, repeatable chaining without re-pressing
-#      Prefix + g, 10-cell, edge movement without corrupting dimensions, and
+#   4. Floating-pane movement (10-cell, repeatable chaining without re-pressing
+#      Prefix + g, 1-cell, edge movement without corrupting dimensions, and
 #      tiled-pane safety)
 #   5. Floating-pane border resize bindings (Prefix + C-Arrow / C-S-Arrow),
 #      functional resize on all 4 borders, min-size clamp, tiled-pane safety,
@@ -238,14 +238,14 @@ try:
 
     move_lines = tmux("list-keys", "-T", "move").stdout.splitlines()
     expected_move = [
-        ("C-Left", "move-pane -L 1"),
-        ("C-Right", "move-pane -R 1"),
-        ("C-Up", "move-pane -U 1"),
-        ("C-Down", "move-pane -D 1"),
-        ("C-S-Left", "move-pane -L 10"),
-        ("C-S-Right", "move-pane -R 10"),
-        ("C-S-Up", "move-pane -U 10"),
-        ("C-S-Down", "move-pane -D 10"),
+        ("C-Left", "move-pane -L 10"),
+        ("C-Right", "move-pane -R 10"),
+        ("C-Up", "move-pane -U 10"),
+        ("C-Down", "move-pane -D 10"),
+        ("C-S-Left", "move-pane -L 1"),
+        ("C-S-Right", "move-pane -R 1"),
+        ("C-S-Up", "move-pane -U 1"),
+        ("C-S-Down", "move-pane -D 1"),
     ]
     for key, cmd in expected_move:
       ln = find_binding(move_lines, "move", key)
@@ -271,99 +271,99 @@ try:
     fl, init_l, init_t, init_w, init_h = pane_geom("floattest")
     check(results, "created floating pane has pane_floating_flag == 1", 1, fl)
 
-    # 1. Repeatable chaining: Prefix + g, C-Right, then C-Right again WITHOUT Prefix + g
+    # 1. Repeatable chaining: Prefix + g, C-Right, then C-Right again WITHOUT Prefix + g (10-cell steps)
     send_keys_raw(PREFIX + b"g")
     send_keys_raw(KEYS["C-Right"])
     send_keys_raw(KEYS["C-Right"])
     check(
         results,
-        "Prefix + g then repeatable C-Right x2 shifts left by +2",
-        (1, init_l + 2, init_t, init_w, init_h),
+        "Prefix + g then repeatable C-Right x2 shifts left by +20",
+        (1, init_l + 20, init_t, init_w, init_h),
         pane_geom("floattest"),
     )
 
     # Exit repeat-time cleanly before next Prefix + g sequence
     time.sleep(1.15)
 
-    # 2. 1-cell C-Left, C-Up, C-Down (repeatable inside single Prefix + g)
+    # 2. 10-cell C-Left, C-Up, C-Down (repeatable inside single Prefix + g)
     send_keys_raw(PREFIX + b"g")
     send_keys_raw(KEYS["C-Left"])
     check(
         results,
-        "Prefix + g then C-Left shifts left by -1",
-        (1, init_l + 1, init_t, init_w, init_h),
+        "Prefix + g then C-Left shifts left by -10",
+        (1, init_l + 10, init_t, init_w, init_h),
         pane_geom("floattest"),
     )
     send_keys_raw(KEYS["C-Up"])
     check(
         results,
-        "repeatable C-Up shifts top by -1",
-        (1, init_l + 1, init_t - 1, init_w, init_h),
+        "repeatable C-Up shifts top by -10",
+        (1, init_l + 10, init_t - 10, init_w, init_h),
         pane_geom("floattest"),
     )
     send_keys_raw(KEYS["C-Down"])
     check(
         results,
-        "repeatable C-Down shifts top by +1",
-        (1, init_l + 1, init_t, init_w, init_h),
+        "repeatable C-Down shifts top by +10",
+        (1, init_l + 10, init_t, init_w, init_h),
         pane_geom("floattest"),
     )
 
     time.sleep(1.15)
 
-    # 3. 10-cell C-S-Right, C-S-Down, C-S-Left, C-S-Up
-    cur_l, cur_t = init_l + 1, init_t
+    # 3. 1-cell C-S-Right, C-S-Down, C-S-Left, C-S-Up
+    cur_l, cur_t = init_l + 10, init_t
     send_keys_raw(PREFIX + b"g")
     send_keys_raw(KEYS["C-S-Right"])
     check(
         results,
-        "Prefix + g then C-S-Right shifts left by +10",
-        (1, cur_l + 10, cur_t, init_w, init_h),
+        "Prefix + g then C-S-Right shifts left by +1",
+        (1, cur_l + 1, cur_t, init_w, init_h),
         pane_geom("floattest"),
     )
     send_keys_raw(KEYS["C-S-Down"])
     check(
         results,
-        "repeatable C-S-Down shifts top by +10",
-        (1, cur_l + 10, cur_t + 10, init_w, init_h),
+        "repeatable C-S-Down shifts top by +1",
+        (1, cur_l + 1, cur_t + 1, init_w, init_h),
         pane_geom("floattest"),
     )
     send_keys_raw(KEYS["C-S-Left"])
     check(
         results,
-        "repeatable C-S-Left shifts left by -10",
-        (1, cur_l, cur_t + 10, init_w, init_h),
+        "repeatable C-S-Left shifts left by -1",
+        (1, cur_l, cur_t + 1, init_w, init_h),
         pane_geom("floattest"),
     )
     send_keys_raw(KEYS["C-S-Up"])
     check(
         results,
-        "repeatable C-S-Up shifts top by -10",
+        "repeatable C-S-Up shifts top by -1",
         (1, cur_l, cur_t, init_w, init_h),
         pane_geom("floattest"),
     )
 
     time.sleep(1.15)
 
-    # 4. Left-edge boundary move: move-pane -X 2 -Y 2 -> C-S-Left
+    # 4. Left-edge boundary move: move-pane -X 2 -Y 2 -> C-Left (10-cell step past 0)
     # Note: tmux 3.8 shifts pane_left cleanly past 0 (-7) without error or dimension changes.
     tmux("move-pane", "-t", float_pane_id, "-X", "2", "-Y", "2")
     drain(0.1)
     edge_fl, edge_l, edge_t, edge_w, edge_h = pane_geom(float_pane_id)
     check(results, "move-pane -X 2 -Y 2 positions near left edge", (1, 3, 3, init_w, init_h), (edge_fl, edge_l, edge_t, edge_w, edge_h))
     send_keys_raw(PREFIX + b"g")
-    send_keys_raw(KEYS["C-S-Left"])
+    send_keys_raw(KEYS["C-Left"])
     after_edge = pane_geom(float_pane_id)
     check(
         results,
-        "C-S-Left near left edge keeps pane floating and dimensions intact",
+        "C-Left near left edge keeps pane floating and dimensions intact",
         (1, True, 3, init_w, init_h),
         (after_edge[0], after_edge[1] <= 1, after_edge[2], after_edge[3], after_edge[4]),
     )
-    send_keys_raw(KEYS["C-S-Right"])
+    send_keys_raw(KEYS["C-Right"])
     check(
         results,
-        "C-S-Right after left-edge move restores pane_left == 3",
+        "C-Right after left-edge move restores pane_left == 3",
         (1, 3, 3, init_w, init_h),
         pane_geom(float_pane_id),
     )
@@ -579,7 +579,7 @@ try:
         results,
         "after reload -T move C-Left still bound with pane_floating_flag",
         True,
-        mcl_line != "" and "#{pane_floating_flag}" in mcl_line and "move-pane -L 1" in mcl_line,
+        mcl_line != "" and "#{pane_floating_flag}" in mcl_line and "move-pane -L 10" in mcl_line,
     )
     check(results, "no tmux errors logged in show-messages (clamp_tiled_reload)", [], show_messages_errors())
 

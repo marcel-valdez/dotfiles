@@ -45,15 +45,15 @@ Add ergonomic, repeatable keyboard controls for moving and resizing tmux 3.8+ na
 ### 2. Floating Pane Movement (`Prefix + g` / `-T move` key table)
 
 - Reuse tmux 3.8's built-in `Prefix + g` (`switch-client -T move`) table so existing snap/corner/menu bindings (`0`, `1`–`4`, `Up/Down/Left/Right`, `M-*`, `,`, `.`) continue working unchanged.
-- Add repeatable (`-r`) 1-cell and 10-cell directional movement bindings in `-T move`, guarded on `#{pane_floating_flag}` so they do not affect tiled panes:
-  - `C-Left` → `if-shell -F "#{pane_floating_flag}" { move-pane -L 1 }`
-  - `C-Right` → `if-shell -F "#{pane_floating_flag}" { move-pane -R 1 }`
-  - `C-Up` → `if-shell -F "#{pane_floating_flag}" { move-pane -U 1 }`
-  - `C-Down` → `if-shell -F "#{pane_floating_flag}" { move-pane -D 1 }`
-  - `C-S-Left` → `if-shell -F "#{pane_floating_flag}" { move-pane -L 10 }`
-  - `C-S-Right` → `if-shell -F "#{pane_floating_flag}" { move-pane -R 10 }`
-  - `C-S-Up` → `if-shell -F "#{pane_floating_flag}" { move-pane -U 10 }`
-  - `C-S-Down` → `if-shell -F "#{pane_floating_flag}" { move-pane -D 10 }`
+- Add repeatable (`-r`) 10-cell (`C-Arrow`) and 1-cell (`C-S-Arrow`) directional movement bindings in `-T move`, guarded on `#{pane_floating_flag}` so they do not affect tiled panes:
+  - `C-Left` → `if-shell -F "#{pane_floating_flag}" { move-pane -L 10 }`
+  - `C-Right` → `if-shell -F "#{pane_floating_flag}" { move-pane -R 10 }`
+  - `C-Up` → `if-shell -F "#{pane_floating_flag}" { move-pane -U 10 }`
+  - `C-Down` → `if-shell -F "#{pane_floating_flag}" { move-pane -D 10 }`
+  - `C-S-Left` → `if-shell -F "#{pane_floating_flag}" { move-pane -L 1 }`
+  - `C-S-Right` → `if-shell -F "#{pane_floating_flag}" { move-pane -R 1 }`
+  - `C-S-Up` → `if-shell -F "#{pane_floating_flag}" { move-pane -U 1 }`
+  - `C-S-Down` → `if-shell -F "#{pane_floating_flag}" { move-pane -D 1 }`
 - Because `-r` is set on each `-T move` arrow binding, repeated taps within `repeat-time` (1000ms) stay in `-T move` without re-pressing `Prefix + g`.
 
 ### 3. Floating Pane Border Resizing (`Prefix + C-Arrow` and `Prefix + C-S-Arrow`)
@@ -85,8 +85,8 @@ Follow existing `~/.tmux.conf` conventions: section comments, explicit `bind-key
 # Floating pane movement & border resizing (tmux 3.8+)
 %if "#{m/r:^(([4-9]|[1-9][0-9]+)\.|3\.([89]|[1-9][0-9]+)|next-3\.([89]|[1-9][0-9]+)|next-[4-9]|master),#{version}}"
 # Prefix + g enters tmux 3.8's built-in 'move' table.
-bind-key -r -T move C-Left    if-shell -F "#{pane_floating_flag}" { move-pane -L 1 }
-bind-key -r -T move C-S-Left  if-shell -F "#{pane_floating_flag}" { move-pane -L 10 }
+bind-key -r -T move C-Left    if-shell -F "#{pane_floating_flag}" { move-pane -L 10 }
+bind-key -r -T move C-S-Left  if-shell -F "#{pane_floating_flag}" { move-pane -L 1 }
 
 # Floating pane right/bottom border resize (also fixes tmux 3.8's floating_pane_flag typo).
 bind-key -r C-Left  if-shell -F "#{pane_floating_flag}" { resize-pane -R -1 } { resize-pane -L 1 }
@@ -102,7 +102,7 @@ bind-key -r C-S-Left  if-shell -F "#{pane_floating_flag}" { resize-pane -L 1 }
   1. Version guard regex truth table evaluated via tmux `display-message -p` across `<3.8` (`3.2a`, `3.7`, `next-3.7`), `>=3.8` (`3.8`, `3.8a`, `3.10`, `4.0`, `next-3.9`, `master`).
   2. Config loads cleanly with zero errors on isolated server (`tmux -S ... -f ~/.tmux.conf`).
   3. All 8 `-T move` bindings (`C-` and `C-S-` arrows) and all 8 `-T prefix` resize bindings (`C-` and `C-S-` arrows) exist with `-r` repeat flag; built-in `-T move` bindings (`1`–`4`, `0`, `Up/Down/Left/Right`) remain intact.
-  4. Functional move tests on a floating pane: `C-Left`/`C-Right`/`C-Up`/`C-Down` shift `pane_left`/`pane_top` by ±1 while keeping `pane_width`/`pane_height` constant; `C-S-Left`/`C-S-Right`/`C-S-Up`/`C-S-Down` shift by ±10.
+  4. Functional move tests on a floating pane: `C-Left`/`C-Right`/`C-Up`/`C-Down` shift `pane_left`/`pane_top` by ±10 while keeping `pane_width`/`pane_height` constant; `C-S-Left`/`C-S-Right`/`C-S-Up`/`C-S-Down` shift by ±1.
   5. Functional resize tests on a floating pane:
      - `C-Right` / `C-Left` grow/shrink width while `pane_left` stays constant.
      - `C-Down` / `C-Up` grow/shrink height while `pane_top` stays constant.
@@ -120,7 +120,7 @@ bind-key -r C-S-Left  if-shell -F "#{pane_floating_flag}" { resize-pane -L 1 }
 ## Success Criteria
 
 - `~/.tmux.conf` reloads cleanly with zero errors on tmux 3.8 (and version-guard regex evaluates `0` for all `< 3.8` versions and `1` for all `>= 3.8` versions).
-- Pressing `Prefix + g` followed by `C-Arrow` moves an active floating pane 1 cell per press (repeatable), and `C-S-Arrow` moves it 10 cells per press (repeatable).
+- Pressing `Prefix + g` followed by `C-Arrow` moves an active floating pane 10 cells per press (repeatable), and `C-S-Arrow` moves it 1 cell per press (repeatable).
 - Pressing `Prefix + C-Arrow` resizes right/bottom borders of an active floating pane (repeatable) and still resizes tiled panes normally.
 - Pressing `Prefix + C-S-Arrow` resizes left/top borders of an active floating pane in the arrow's direction (repeatable) without breaking tiled panes.
 - `Prefix + n`, `Prefix + p`, and `Prefix + b` are unbound; `Prefix + C-n` and `Prefix + C-p` remain intact.
