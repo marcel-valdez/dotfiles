@@ -15,9 +15,16 @@
 #      and built-in viewport panning hints (S-Arrow / DC)
 #   5. Idempotent double reload and clean show-messages
 #
+# On tmux <3.8 (e.g. 3.7b, the gMac's tmux before Homebrew's 3.8) the 3.8+
+# parts of scenario 4 (Prefix + g / -T move and the floating-pane border hints)
+# are replaced by <3.8 checks: no move-table binding, and a plain RESIZE hint
+# even on a floating pane. Each run covers one set; point TMUX_BIN at the other
+# tmux for the rest.
+#
 # Usage:
 #   bash scripts/tests/test_tmux_mode_hints.sh
 #   TMUX_CONF=/path/to/.tmux.conf bash scripts/tests/test_tmux_mode_hints.sh
+#   TMUX_BIN=/path/to/tmux-3.7b bash scripts/tests/test_tmux_mode_hints.sh
 # ==============================================================================
 
 set -uo pipefail
@@ -56,6 +63,15 @@ make_fake_home() {
   mktemp -d "${TEST_ROOT}/home_XXXXXX"
 }
 
+# Same version regex as the ~/.tmux.conf 3.8+ %if guard (floating panes).
+tmux_supports_floating() {
+  local version re
+  version="$("${TMUX_BIN}" -V 2>/dev/null)"
+  version="${version#tmux }"
+  re='^(([4-9]|[1-9][0-9]+)\.|3\.([89]|[1-9][0-9]+)|next-3\.([89]|[1-9][0-9]+)|next-[4-9]|master)'
+  [[ "${version}" =~ ${re} ]]
+}
+
 test_tmux32_version_guard_regex() {
   local regex expected_line sock home actual ver
   regex='^(([4-9]|[1-9][0-9]+)\.|3\.([2-9]|[1-9][0-9]+)|next-3\.([2-9]|[1-9][0-9]+)|next-[4-9]|master)'
@@ -89,7 +105,7 @@ test_tmux32_version_guard_regex() {
 }
 
 run_pty_suite() {
-  local home sock output parsed name expected actual driver_rc parse_rc
+  local home sock output parsed name expected actual driver_rc parse_rc floating
   home="$(make_fake_home)"
   sock="${TEST_ROOT}/hints.sock"
   SERVER_SOCK="${sock}"
@@ -107,7 +123,9 @@ import sys
 import termios
 import time
 
-tmux_bin, tmux_conf, fake_home, sock = sys.argv[1:5]
+tmux_bin, tmux_conf, fake_home, sock, floating_arg = sys.argv[1:6]
+# tmux 3.8+: the config binds Prefix + g / -T move and the floating border keys.
+FLOATING = floating_arg == "1"
 
 base_env = os.environ.copy()
 base_env.pop("TMUX", None)
@@ -213,21 +231,26 @@ try:
   all_keys = tmux("list-keys").stdout.splitlines()
 
   # 1. Verify EVERY -r binding has display-message -d 1000 and NEVER -N
+  #    (tmux <3.8 has 15: no C-S-Arrow border keys and no -T move nudges)
+  min_repeat = 20 if FLOATING else 15
   repeat_lines = [ln for ln in all_keys if ln.startswith("bind-key -r ")]
-  check(results, "at least 20 repeatable bindings registered", True, len(repeat_lines) >= 20)
+  check(results, f"at least {min_repeat} repeatable bindings registered", True, len(repeat_lines) >= min_repeat)
   missing_hint = [ln for ln in repeat_lines if "display-message -d 1000" not in ln]
   check(results, "100% of -r bindings wire display-message -d 1000", [], missing_hint)
   has_n_flag = [ln for ln in all_keys if "display-message" in ln and " -N " in ln]
   check(results, "no display-message binding uses -N flag", [], has_n_flag)
 
-  # Verify Prefix + g wires display-message -d 0
+  # Verify Prefix + g wires display-message -d 0 (tmux 3.8+ only)
   g_lines = [ln for ln in all_keys if "switch-client -T move" in ln]
-  check(
-      results,
-      "Prefix + g switches to move table with display-message -d 0",
-      True,
-      len(g_lines) == 1 and "display-message -d 0" in g_lines[0],
-  )
+  if FLOATING:
+    check(
+        results,
+        "Prefix + g switches to move table with display-message -d 0",
+        True,
+        len(g_lines) == 1 and "display-message -d 0" in g_lines[0],
+    )
+  else:
+    check(results, "<3.8: no switch-client -T move binding", [], g_lines)
 
   # Verify message-style matches customized ble.sh vbell error colors
   msg_style = tmux("show-options", "-gv", "message-style").stdout.strip()
@@ -302,43 +325,55 @@ try:
   drain_plain(0.1)
 
   # 6. Floating pane tests: resize hint, -T move -d 0 persistence, menu ',', and timed nudge repeat
+  #    (tmux 3.7 creates floating panes too, but only 3.8+ binds C-S-Arrow and -T move)
   tmux("new-pane", "-X", "25", "-Y", "6", "-x", "30", "-y", "10", "cat")
   drain_plain(0.15)
 
   float_resize = tmux("display-message", "-p", "#{E:@hint_resize}").stdout.strip()
   float_move = tmux("display-message", "-p", "#{E:@hint_move}").stdout.strip()
-  check(results, "floating @hint_resize mentions both border groups", True, "right/bottom border" in float_resize and "left/top border" in float_resize)
   check(results, "floating @hint_move renders literal comma in ,/.: menu", True, ",/.: menu" in float_move)
 
-  out_fr = send_raw(PREFIX + KEYS["C-Right"])
-  check(results, "floating Prefix + C-Right shows floating RESIZE hint", True, "left/top border" in out_fr)
-  out_fl = send_raw(KEYS["C-S-Left"])
-  check(results, "floating repeatable C-S-Left refreshes RESIZE hint", True, "left/top border" in out_fl)
-  time.sleep(1.1)
-  drain_plain(0.1)
+  if FLOATING:
+    check(results, "floating @hint_resize mentions both border groups", True, "right/bottom border" in float_resize and "left/top border" in float_resize)
 
-  # Untimed Prefix + g (-d 0): persists past 1.1s
-  out_g = send_raw(PREFIX + b"g")
-  check(results, "Prefix + g enters move table", "move", client_table())
-  check(results, "Prefix + g shows MOVE hint with ,/.: menu", True, "MOVE" in out_g and ",/.: menu" in out_g)
-  time.sleep(1.15)
-  out_g_wait = drain_plain(0.1)
-  check(results, "Prefix + g stays in move table past repeat-time", "move", client_table())
-  check(results, "Prefix + g -d 0 hint stays up past repeat-time", False, "DAEMON_TICK_MARKER" in out_g_wait)
+    out_fr = send_raw(PREFIX + KEYS["C-Right"])
+    check(results, "floating Prefix + C-Right shows floating RESIZE hint", True, "left/top border" in out_fr)
+    out_fl = send_raw(KEYS["C-S-Left"])
+    check(results, "floating repeatable C-S-Left refreshes RESIZE hint", True, "left/top border" in out_fl)
+    time.sleep(1.1)
+    drain_plain(0.1)
 
-  # Press C-Right inside move -> transitions to timed nudge hint, then expires after 1s
-  out_nudge = send_raw(KEYS["C-Right"])
-  check(results, "-T move C-Right shows timed nudge hint", True, "C-←/→/↑/↓: nudge 10" in out_nudge and "C-S-←/→/↑/↓: nudge 1" in out_nudge)
-  time.sleep(1.1)
-  out_nudge_exp = drain_plain(0.15)
-  check(results, "-T move repeat exits after repeat-time", "root", client_table())
-  check(results, "status bar restored after -T move repeat expires", True, "DAEMON_TICK_MARKER" in out_nudge_exp)
+    # Untimed Prefix + g (-d 0): persists past 1.1s
+    out_g = send_raw(PREFIX + b"g")
+    check(results, "Prefix + g enters move table", "move", client_table())
+    check(results, "Prefix + g shows MOVE hint with ,/.: menu", True, "MOVE" in out_g and ",/.: menu" in out_g)
+    time.sleep(1.15)
+    out_g_wait = drain_plain(0.1)
+    check(results, "Prefix + g stays in move table past repeat-time", "move", client_table())
+    check(results, "Prefix + g -d 0 hint stays up past repeat-time", False, "DAEMON_TICK_MARKER" in out_g_wait)
 
-  # Press Prefix + g then ',' -> opens Move menu cleanly
-  send_raw(PREFIX + b"g")
-  out_menu = send_raw(b",")
-  check(results, "Prefix + g then ',' opens built-in Move menu", True, "Top Left" in out_menu)
-  send_raw(b"q")
+    # Press C-Right inside move -> transitions to timed nudge hint, then expires after 1s
+    out_nudge = send_raw(KEYS["C-Right"])
+    check(results, "-T move C-Right shows timed nudge hint", True, "C-←/→/↑/↓: nudge 10" in out_nudge and "C-S-←/→/↑/↓: nudge 1" in out_nudge)
+    time.sleep(1.1)
+    out_nudge_exp = drain_plain(0.15)
+    check(results, "-T move repeat exits after repeat-time", "root", client_table())
+    check(results, "status bar restored after -T move repeat expires", True, "DAEMON_TICK_MARKER" in out_nudge_exp)
+
+    # Press Prefix + g then ',' -> opens Move menu cleanly
+    send_raw(PREFIX + b"g")
+    out_menu = send_raw(b",")
+    check(results, "Prefix + g then ',' opens built-in Move menu", True, "Top Left" in out_menu)
+    send_raw(b"q")
+  else:
+    # <3.8: the hint offers only C-Arrows, and C-S-Left (unbound) ends the repeat.
+    check(results, "<3.8: floating @hint_resize offers only C-Arrows", True, "resize pane" in float_resize and "left/top border" not in float_resize)
+    out_fr = send_raw(PREFIX + KEYS["C-Right"])
+    check(results, "<3.8: floating Prefix + C-Right shows plain RESIZE hint", True, "RESIZE" in out_fr and "resize pane" in out_fr and "left/top border" not in out_fr)
+    send_raw(KEYS["C-S-Left"])
+    check(results, "<3.8: C-S-Left ends the resize repeat", "root", client_table())
+    time.sleep(1.1)
+    drain_plain(0.1)
 
   # 7. Idempotent reload (twice) & clean show-messages
   r1 = tmux("source-file", tmux_conf)
@@ -366,7 +401,11 @@ finally:
 PYEOF
 
   driver_rc=0
-  output="$(python3 "${TEST_ROOT}/driver.py" "${TMUX_BIN}" "${TMUX_CONF}" "${home}" "${sock}")" || driver_rc=$?
+  floating=0
+  if tmux_supports_floating; then
+    floating=1
+  fi
+  output="$(python3 "${TEST_ROOT}/driver.py" "${TMUX_BIN}" "${TMUX_CONF}" "${home}" "${sock}" "${floating}")" || driver_rc=$?
   assert_eq "0" "${driver_rc}" "driver.py exited 0"
   if [[ -z "${output}" ]]; then
     assert_eq "non-empty json output" "" "driver.py produced output"
@@ -403,6 +442,9 @@ main() {
     return 1
   fi
   test_tmux32_version_guard_regex
+  if ! tmux_supports_floating; then
+    echo "SKIP: Prefix + g / floating-border hint scenarios need tmux 3.8+ ($("${TMUX_BIN}" -V)); running the <3.8 checks instead" >&2
+  fi
   run_pty_suite
   echo "tmux mode hints tests (${TMUX_BIN}): ${PASS_COUNT} passed, ${FAIL_COUNT} failed"
   (( PASS_COUNT > 0 && FAIL_COUNT == 0 ))

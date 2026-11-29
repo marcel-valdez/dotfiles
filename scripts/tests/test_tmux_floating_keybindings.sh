@@ -733,7 +733,7 @@ prefix_binding() {
 }
 
 test_pre38_guard_skips_floating_bindings() {
-  local home sock prefix_keys move_keys key line src_err hook
+  local home sock prefix_keys move_keys key dir line src_err hook
   home="$(make_fake_home)"
   sock="${TEST_ROOT}/pre38.sock"
   SERVER_SOCK="${sock}"
@@ -753,8 +753,10 @@ test_pre38_guard_skips_floating_bindings() {
 
   for key in C-Left C-Right C-Up C-Down; do
     line="$(prefix_binding "${prefix_keys}" "${key}")"
-    assert_eq "no" "$( [[ "${line}" == *pane_floating_flag* ]] && echo yes || echo no )" \
-      "<3.8: Prefix + ${key} keeps tmux's default resize-pane"
+    dir="${key#C-}"
+    dir="${dir:0:1}"
+    assert_eq "yes" "$( [[ "${line}" == *"resize-pane -${dir} 1"* && "${line}" != *pane_floating_flag* ]] && echo yes || echo no )" \
+      "<3.8: Prefix + ${key} uses the plain resize-pane -${dir} 1 fallback"
   done
   for key in C-S-Left C-S-Right C-S-Up C-S-Down; do
     assert_eq "" "$(prefix_binding "${prefix_keys}" "${key}")" "<3.8: Prefix + ${key} is not bound"
