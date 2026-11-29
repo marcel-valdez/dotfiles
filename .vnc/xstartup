@@ -35,9 +35,9 @@ vnc_index=$(echo "${DISPLAY}" | grep -o '[0-9]')
 export TMUX_INIT_SESSION="vnc-${vnc_index}"
 export TMUX=""
 
-if [ -x "${HOME}/.xinitrc" ]; then
-  log "Running ${HOME}/.xinitrc"
-  "${HOME}/.xinitrc"
+if [ -x "${HOME}/.xinitrc.linux" ]; then
+  log "Running ${HOME}/.xinitrc.linux"
+  "${HOME}/.xinitrc.linux"
 fi
 
 if [ -x "${HOME}/.xsession" ]; then

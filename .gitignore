@@ -28,7 +28,10 @@
 # (XQuartz loads ~/.Xmodmap); Linux X sessions load .Xmodmap.linux via .xsession.
 !.Xmodmap.linux
 !.Xmodmap.xquartz
-!.xinitrc
+# ~/.xinitrc stays untracked: XQuartz's startx runs ~/.xinitrc in place of its
+# own xinitrc (which loads ~/.Xmodmap and starts quartz-wm); Linux X sessions
+# run .xinitrc.linux via .xprofile and .vnc/xstartup.
+!.xinitrc.linux
 !.xsession
 !.xprofile
 !.xsessionrc

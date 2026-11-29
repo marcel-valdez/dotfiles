@@ -13,7 +13,7 @@ function today() {
 echo "$(today) $(now) Executed .xprofile during initialization" >> ~/.xstartup.log
 # it seems that .xsessionrc is actually executed by the environment
 # so we should not execute it ourselves here, instead we should execute
-# .xinitrc
-if [ -f "${HOME}/.xinitrc" ]; then
-  source "${HOME}/.xinitrc"
+# .xinitrc.linux (not ~/.xinitrc, which XQuartz's startx would run on macOS)
+if [ -f "${HOME}/.xinitrc.linux" ]; then
+  source "${HOME}/.xinitrc.linux"
 fi
