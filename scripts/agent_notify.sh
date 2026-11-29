@@ -51,17 +51,22 @@ ${BODY}
 EOF
         )
 
+_has_tmux_notify=0
+if run type tmux-notify &>/dev/null; then
+  _has_tmux_notify=1
+fi
+
 # 1. Send push notification via Google Knock if available
 if [[ -r "${HOME}/.googlerc.d/lib/knock_resolver.sh" ]]; then
   source "${HOME}/.googlerc.d/lib/knock_resolver.sh"
   if knock::source &>/dev/null; then
     log::debug "knock sourced (${KNOCK_RELEASE_DIR:-})"
-    dispatch knock "${FULL_MSG}"
+    KNOCK_SKIP_TMUX_NOTIFY="${_has_tmux_notify}" dispatch knock "${FULL_MSG}"
   fi
 fi
 
-# 2. Send in-tmux modal popup notification if available
-if run type tmux-notify &>/dev/null; then
+# 2. Send in-tmux notification if available
+if (( _has_tmux_notify )); then
   dispatch tmux-notify "${TITLE}" "${BODY}"
 fi
 
