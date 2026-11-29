@@ -38,8 +38,9 @@ def _read_pid_cmdline(pid: int) -> bytes | None:
     """Return *pid*'s command line, or None when no such process is running.
 
     Reads /proc/<pid>/cmdline (NUL-separated argv) where /proc exists. macOS has
-    no /proc, so it asks `ps -o command= -p <pid>` instead (space-separated argv,
-    which the viewer marker substring check accepts all the same).
+    no /proc, so it asks `ps -ww -o command= -p <pid>` instead (space-separated
+    argv with unlimited width, which the viewer marker substring check accepts
+    all the same).
     """
     if _PROC_ROOT.is_dir():
         try:
@@ -48,7 +49,7 @@ def _read_pid_cmdline(pid: int) -> bytes | None:
             return None
     try:
         proc = subprocess.run(
-            ["ps", "-o", "command=", "-p", str(pid)],
+            ["ps", "-ww", "-o", "command=", "-p", str(pid)],
             capture_output=True,
             timeout=_PS_TIMEOUT_SEC,
             check=False,

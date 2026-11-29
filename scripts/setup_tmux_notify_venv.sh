@@ -4,14 +4,38 @@ set -euo pipefail
 
 VENV_DIR="${TMUX_NOTIFY_VENV:-${HOME}/.local/share/tmux-notify/venv}"
 
+_find_pip_with_python_flag() {
+  local candidate
+  for candidate in pip3 pip; do
+    if command -v "${candidate}" >/dev/null 2>&1 &&
+      "${candidate}" --help 2>/dev/null | grep -Fq -- '--python'; then
+      printf '%s\n' "${candidate}"
+      return 0
+    fi
+  done
+  return 1
+}
+
 if [[ ! -x "${VENV_DIR}/bin/python" ]]; then
   mkdir -p "$(dirname "${VENV_DIR}")"
   if python3 -c 'import ensurepip' >/dev/null 2>&1; then
     python3 -m venv "${VENV_DIR}"
   elif command -v virtualenv >/dev/null 2>&1; then
     virtualenv -p python3 "${VENV_DIR}"
+  elif PIP_BIN="$(_find_pip_with_python_flag)"; then
+    python3 -m venv --without-pip "${VENV_DIR}"
+    "${PIP_BIN}" --python "${VENV_DIR}/bin/python" install --quiet pip
   else
-    echo "Error: neither python3 ensurepip nor virtualenv is available" >&2
+    echo "Error: neither python3 ensurepip, virtualenv, nor pip --python is available" >&2
+    exit 1
+  fi
+fi
+
+if [[ ! -x "${VENV_DIR}/bin/pip" ]]; then
+  if PIP_BIN="$(_find_pip_with_python_flag)"; then
+    "${PIP_BIN}" --python "${VENV_DIR}/bin/python" install --quiet pip
+  else
+    echo "Error: pip missing in '${VENV_DIR}' and no host pip --python available" >&2
     exit 1
   fi
 fi
