@@ -207,13 +207,20 @@ try:
 
   # Build deterministic session/window topology:
   #   alpha: windows 1 (a1), 2 (a2)
-  #   beta:  windows 1 (b1), 2 (b2, active), 3 (b3)
+  #   beta:  windows 1 (b1), 2 (b2, active), 3 (b3)  (@hidden 0 -> visible)
   #   gamma: window  1 (g1)
+  # Plus hidden utility sessions (^_ prefix and @hidden 1) that must be
+  # excluded from the switcher list.
   tmux("new-window", "-t", "alpha", "-n", "a2")
   tmux("new-session", "-d", "-s", "beta", "-n", "b1")
+  tmux("set-option", "-t", "=beta:", "@hidden", "0")
   tmux("new-window", "-t", "beta", "-n", "b2")
   tmux("new-window", "-t", "beta", "-n", "b3")
   tmux("new-session", "-d", "-s", "gamma", "-n", "g1")
+  for hidden_name in ("_scratch", "_cider", "_jetski_dash", "_jetski_sidebar_1", "_chief_of_staff", "tagged_hidden"):
+    tmux("new-session", "-d", "-s", hidden_name)
+  tmux("set-option", "-t", "=_scratch:", "@hidden", "1")
+  tmux("set-option", "-t", "=tagged_hidden:", "@hidden", "1")
 
   # Seed distinct pane markers at the bottom of each pane (so tail -height under
   # --preview-window=80%,follow displays them) with no same-column character
@@ -255,6 +262,9 @@ try:
     preview_ok = True
     for needle in case.get("expect_preview", []):
       if needle not in preview_screen:
+        preview_ok = False
+    for forbidden in case.get("expect_absent", []):
+      if forbidden in preview_screen:
         preview_ok = False
     results.append({
         "name": case["name"],
@@ -342,6 +352,27 @@ test_session_switcher_end_to_end() {
       "start": "alpha:1",
       "keys": ["DOWN", "ESC"],
       "expected": "alpha:1"
+    },
+    {
+      "name": "Hidden sessions (^_ and @hidden=1) are excluded from switcher list",
+      "start": "alpha:1",
+      "keys": ["ESC"],
+      "expected": "alpha:1",
+      "expect_absent": ["_scratch", "_cider", "_jetski_dash", "_jetski_sidebar_1", "_chief_of_staff", "tagged_hidden"]
+    },
+    {
+      "name": "Opening switcher from ^_ hidden session (_scratch) defaults cursor to first visible session",
+      "start": "_scratch:1",
+      "keys": ["ENTER"],
+      "expected": "alpha:1",
+      "expect_absent": ["_cider", "_jetski_dash", "_jetski_sidebar_1", "_chief_of_staff", "tagged_hidden"]
+    },
+    {
+      "name": "Opening switcher from @hidden=1 session (tagged_hidden) defaults cursor to first visible session",
+      "start": "tagged_hidden:1",
+      "keys": ["ENTER"],
+      "expected": "alpha:1",
+      "expect_absent": ["_scratch", "_cider", "_jetski_dash", "_jetski_sidebar_1", "_chief_of_staff"]
     }
   ]'
 
