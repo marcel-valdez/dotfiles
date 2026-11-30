@@ -1,0 +1,347 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# fif: Interactive file-content & filename multi-stage filter using rg + fzf
+# ==============================================================================
+# Reads file paths and/or directories from stdin (expanding directories
+# recursively), then launches an interactive fzf session backed by ripgrep
+# (rg-file) with multi-stage narrowing (Ctrl-Space / Ctrl-Delete), mode
+# switching between ripgrep content search and fzf filename search
+# (Ctrl-F / Ctrl-R), batcat preview/popup (Ctrl-/), and emacs-client open
+# (Ctrl-O).
+#
+# Usage:
+#   ls | fif [--no-emoji] [initial_query]
+#   find . -maxdepth 2 | fif [--no-emoji] [--] [initial_query]
+# ==============================================================================
+
+set -uo pipefail
+
+WORK_DIR=""
+cleanup() {
+  if [[ -n "${WORK_DIR}" ]]; then
+    rm -rf -- "${WORK_DIR}"
+  fi
+}
+trap cleanup EXIT
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+__debug() {
+  if [[ -n "${DEBUG:-}" ]]; then
+    echo "$@" >&2
+  fi
+}
+
+# Detect whether the active terminal can cleanly render single-codepoint emojis
+# (falling back conservatively to pure ASCII [R]/[F] markers otherwise).
+# Override globally across custom tools with TERM_EMOJI=auto|1|0|true|false|yes|no|on|off|emoji|ascii.
+supports_emoji() {
+  local override="${TERM_EMOJI:-auto}"
+  case "${override,,}" in
+    1|true|yes|on|emoji|unicode) return 0 ;;
+    0|false|no|off|ascii)        return 1 ;;
+  esac
+
+  local charmap=""
+  if command -v locale &>/dev/null; then
+    charmap="$(locale charmap 2>/dev/null || true)"
+  fi
+  if [[ -n "${charmap}" ]]; then
+    [[ "${charmap^^}" == *UTF-8* || "${charmap^^}" == *UTF8* ]] || return 1
+  else
+    local loc="${LC_ALL:-${LC_CTYPE:-${LANG:-}}}"
+    [[ "${loc^^}" == *UTF-8* || "${loc^^}" == *UTF8* ]] || return 1
+  fi
+
+  local term="${TERM:-}"
+  case "${term}" in
+    ""|dumb|linux|vt100|vt102|vt220|cons25|cygwin)
+      return 1
+      ;;
+  esac
+
+  if [[ -n "${KITTY_WINDOW_ID:-}" || -n "${WEZTERM_PANE:-}" || -n "${WEZTERM_EXECUTABLE:-}" \
+     || -n "${WT_SESSION:-}" || -n "${KONSOLE_VERSION:-}" \
+     || -n "${GNOME_TERMINAL_SCREEN:-}" || -n "${VTE_VERSION:-}" ]]; then
+    return 0
+  fi
+
+  case "${TERM_PROGRAM:-}" in
+    WezTerm|iTerm.app|Apple_Terminal|vscode|Alacritty|ghostty|Hyper|mintty|rio|WarpTerminal)
+      return 0
+      ;;
+  esac
+
+  case "${term}" in
+    *kitty*|*wezterm*|*alacritty*|*ghostty*)
+      return 0
+      ;;
+  esac
+
+  case "${COLORTERM:-}" in
+    truecolor|24bit)
+      return 0
+      ;;
+  esac
+
+  # Inside tmux (e.g. SSH/mosh where COLORTERM wasn't forwarded), check client capabilities.
+  if [[ -n "${TMUX:-}" ]] && command -v tmux &>/dev/null; then
+    local client_info=""
+    client_info="$(tmux display-message -p '#{client_utf8}|#{client_termname}|#{client_termfeatures}' 2>/dev/null || true)"
+    local c_utf8="${client_info%%|*}"
+    local rest="${client_info#*|}"
+    local c_term="${rest%%|*}"
+    local c_feat="${rest#*|}"
+    if [[ "${c_utf8}" == "1" ]]; then
+      case "${c_term}" in
+        *kitty*|*wezterm*|*alacritty*|*ghostty*) return 0 ;;
+      esac
+      [[ "${c_feat}" == *RGB* ]] && return 0
+    fi
+  fi
+
+  return 1
+}
+
+usage() {
+  cat <<'EOF'
+Usage: <file-list-on-stdin> | fif [--no-emoji] [--] [initial_query]
+
+Interactively search and narrow a list of files/directories from stdin using
+ripgrep (content search) and fzf (filename search).
+
+Options:
+  --no-emoji   Disable emoji prompt markers and use pure ASCII ([R] / [F]);
+               overrides TERM_EMOJI and terminal auto-detection
+  --           End of options (allows initial_query starting with '-')
+  -h, --help   Show this help text and exit
+
+Keybindings:
+  Ctrl-Space   Lock current matches as new working set (push filter)
+  Ctrl-Delete  Undo last filter (pop filter)
+  Ctrl-F       Switch to fzf filename-search mode
+  Ctrl-R       Switch back to ripgrep content-search mode
+  Ctrl-O       Open selected file(s) in emacs-client
+  Ctrl-/       Open focused file in a tmux batcat popup
+  Enter        Print selected file(s) to stdout
+
+Environment:
+  TERM_EMOJI   Global emoji toggle: auto (default), truthy (1|true|yes|on|emoji)
+               to force 🔍 / 📄, or falsy (0|false|no|off|ascii) to force [R] / [F]
+EOF
+}
+
+main() {
+  local initial_query=""
+  local no_emoji=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -h|--help)
+        usage
+        return 0
+        ;;
+      --no-emoji)
+        no_emoji=1
+        shift
+        ;;
+      --)
+        shift
+        initial_query="${1:-}"
+        break
+        ;;
+      *)
+        initial_query="$1"
+        shift
+        break
+        ;;
+    esac
+  done
+
+  __debug "fif: Checks."
+  if ! command -v rg &>/dev/null; then
+    echo "Ripgrep required. sudo apt install ripgrep" >&2
+    return 1
+  fi
+
+  if ! command -v fzf &>/dev/null; then
+    echo "Fzf required. sudo apt install fzf" >&2
+    return 1
+  fi
+
+  if ! command -v sponge &>/dev/null; then
+    echo "Sponge required. sudo apt install moreutils" >&2
+    return 1
+  fi
+
+  local rg_file_bin=""
+  if rg_file_bin="$(command -v rg-file 2>/dev/null)"; then
+    :
+  elif [[ -x "${SCRIPT_DIR}/rg-file" ]]; then
+    rg_file_bin="${SCRIPT_DIR}/rg-file"
+  else
+    echo "rg-file required on PATH (expected alongside fif in ${SCRIPT_DIR})." >&2
+    return 1
+  fi
+
+  local emacs_client_bin=""
+  if emacs_client_bin="$(command -v emacs-client 2>/dev/null)"; then
+    :
+  elif [[ -x "${SCRIPT_DIR}/emacs-client" ]]; then
+    emacs_client_bin="${SCRIPT_DIR}/emacs-client"
+  else
+    emacs_client_bin="emacs-client"
+  fi
+
+  local bat_bin="batcat"
+  if ! command -v batcat &>/dev/null && command -v bat &>/dev/null; then
+    bat_bin="bat"
+  fi
+
+  __debug "fif: Start."
+  WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/fif.XXXXXX")"
+  local work_dir="${WORK_DIR}"
+
+  local prompt_ln="${work_dir}/prompt.current"
+  local results_ln="${work_dir}/files.current"
+  local rg_query_file="${work_dir}/rg-query"
+  local fzf_query_file="${work_dir}/fzf-query"
+  local mode_file="${work_dir}/mode"
+  local prompt_file_history="${work_dir}/prompt.history"
+  local results_file_history="${work_dir}/files.history"
+  local prompt_file
+  local results_file
+  prompt_file="$(mktemp "${work_dir}/prompt.XXXXXX")"
+  results_file="$(mktemp "${work_dir}/files.XXXXXX")"
+
+  local rg_marker='[R]'
+  local fzf_marker='[F]'
+  if (( no_emoji == 0 )) && supports_emoji; then
+    rg_marker='🔍'
+    fzf_marker='📄'
+  fi
+
+  : > "${rg_query_file}"
+  : > "${fzf_query_file}"
+  printf 'rg' > "${mode_file}"
+  printf '%s\n' "${prompt_file}" > "${prompt_file_history}"
+  ln -sf "${prompt_file}" "${prompt_ln}"
+  printf '%s\n' "${results_file}" > "${results_file_history}"
+  ln -sf "${results_file}" "${results_ln}"
+
+  local term_width
+  term_width="$(tput cols 2>/dev/null || echo 80)"
+  [[ "${term_width}" =~ ^[0-9]+$ ]] || term_width=80
+  local half_term_width=$((term_width / 2))
+  local preview_title_width=$((half_term_width - 10))
+  (( preview_title_width < 1 )) && preview_title_width=1
+
+  local filename
+  while IFS= read -r filename || [[ -n "${filename}" ]]; do
+    [[ -z "${filename}" ]] && continue
+    if [[ -d "${filename}" ]]; then
+      find "${filename}" -type f >> "${results_ln}"
+    else
+      printf '%s\n' "${filename}" >> "${results_ln}"
+    fi
+  done
+
+  __debug "fif: Step 1."
+  LC_ALL=C sort -u "${results_ln}" | sponge "${results_ln}"
+  printf '%s' '> ' > "${prompt_ln}"
+
+  local rg_header=$'[RG MODE] ctrl-space:filter / ctrl-delete:undo-filter\nctrl+o:open / ctrl+/: popup batcat / ctrl-f:fzf mode'
+  local fzf_header=$'[FZF MODE] ctrl-space:filter / ctrl-delete:undo-filter\nctrl+o:open / ctrl+/: popup batcat / ctrl-r:rg mode'
+  local _pwd
+  _pwd="$(pwd)"
+
+  local push_script="${work_dir}/push-filter.sh"
+  local pop_script="${work_dir}/pop-filter.sh"
+  local rg_reload_script="${work_dir}/rg-reload.sh"
+
+  cat > "${push_script}" <<EOF
+#!/usr/bin/env bash
+set -uo pipefail
+query="\${1:-}"
+shift || true
+(( \$# == 0 )) && exit 0
+mode="\$(cat '${mode_file}' 2>/dev/null || echo rg)"
+if [[ "\${mode}" == "fzf" ]]; then
+  marker='${fzf_marker}'
+else
+  marker='${rg_marker}'
+fi
+new_results="\$(mktemp '${work_dir}/files.XXXXXX')"
+new_prompt="\$(mktemp '${work_dir}/prompt.XXXXXX')"
+cp '${prompt_ln}' "\${new_prompt}"
+if [[ -n "\${query}" ]]; then
+  printf '%s %s > ' "\${marker}" "\${query}" >> "\${new_prompt}"
+else
+  printf '%s > ' "\${marker}" >> "\${new_prompt}"
+fi
+printf '%s\n' "\$@" | LC_ALL=C sort -u > "\${new_results}"
+printf '%s\n' "\${new_results}" >> '${results_file_history}'
+printf '%s\n' "\${new_prompt}" >> '${prompt_file_history}'
+ln -sf "\${new_results}" '${results_ln}'
+ln -sf "\${new_prompt}" '${prompt_ln}'
+: > '${rg_query_file}'
+: > '${fzf_query_file}'
+EOF
+
+  cat > "${pop_script}" <<EOF
+#!/usr/bin/env bash
+set -uo pipefail
+lines="\$(wc -l < '${results_file_history}')"
+(( lines <= 1 )) && exit 0
+head -n -1 '${results_file_history}' | sponge '${results_file_history}'
+head -n -1 '${prompt_file_history}' | sponge '${prompt_file_history}'
+ln -sf "\$(tail -n 1 '${results_file_history}')" '${results_ln}'
+ln -sf "\$(tail -n 1 '${prompt_file_history}')" '${prompt_ln}'
+: > '${rg_query_file}'
+: > '${fzf_query_file}'
+EOF
+
+  cat > "${rg_reload_script}" <<EOF
+#!/usr/bin/env bash
+set -uo pipefail
+[[ ! -s '${results_ln}' ]] && exit 0
+if [[ "\${1:-}" == "--from-file" ]]; then
+  query="\$(cat '${rg_query_file}' 2>/dev/null || true)"
+else
+  query="\${1:-}"
+fi
+if [[ -n "\${query}" ]]; then
+  '${rg_file_bin}' --files-with-matches --line-buffered --file-list-path '${results_ln}' -e "\${query}" | LC_ALL=C sort || true
+else
+  cat '${results_ln}'
+fi
+EOF
+
+  chmod +x "${push_script}" "${pop_script}" "${rg_reload_script}"
+
+  __debug "fif: Step 2."
+  local fzf_rc=0
+  FZF_DEFAULT_COMMAND="cat '${results_ln}'" \
+    fzf \
+    --sort \
+    --multi \
+    --preview 'test -n {} && rg --pretty --context 5 -- {q} {}' \
+    --ansi --phony --query "${initial_query}" \
+    --bind "start:reload('${rg_reload_script}' {q})" \
+    --bind "focus:transform-preview-label(printf '%s' {} | tail -c ${preview_title_width})" \
+    --bind "result:transform-preview-label(printf '%s' {} | tail -c ${preview_title_width})" \
+    --bind "change:reload(sleep 0.25 && '${rg_reload_script}' {q})" \
+    --bind "ctrl-space:select-all+execute-silent('${push_script}' {q} {+})+transform-prompt(cat '${prompt_ln}')+clear-query+reload(cat '${results_ln}')" \
+    --bind "ctrl-delete:deselect-all+execute-silent('${pop_script}')+transform-prompt(cat '${prompt_ln}')+clear-query+reload(cat '${results_ln}')" \
+    --bind "ctrl-f:unbind(change,ctrl-f)+change-header(${fzf_header})+enable-search+rebind(ctrl-r)+transform-query(printf 'fzf' > '${mode_file}'; printf '%s' {q} > '${rg_query_file}'; cat '${fzf_query_file}')+change-preview(${bat_bin} --paging=never --style='numbers,changes' --color=always {})" \
+    --bind "ctrl-r:unbind(ctrl-r)+change-header(${rg_header})+disable-search+transform-query(printf 'rg' > '${mode_file}'; printf '%s' {q} > '${fzf_query_file}'; cat '${rg_query_file}')+reload('${rg_reload_script}' --from-file)+rebind(change,ctrl-f)+change-preview(test -n {} && rg --pretty --context 5 -- {q} {})" \
+    --bind "ctrl-o:become('${emacs_client_bin}' {+})" \
+    --prompt "$(cat "${prompt_ln}")" \
+    --bind "ctrl-/:execute:tmux display-popup -w '80%' -h '80%' -d '${_pwd}' -T '{}' -E ${bat_bin} --paging=always --style='numbers,changes' --color=always {}" \
+    --header "${rg_header}" || fzf_rc=$?
+
+  return "${fzf_rc}"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+  main "$@"
+fi
