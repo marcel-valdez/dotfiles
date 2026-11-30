@@ -8,11 +8,14 @@ import pytest
 
 from tmux_notify.config import (
     BehaviorConfig,
+    ClassifierConfig,
+    FilterRule,
     GeometryConfig,
     KeysConfig,
     NotifyConfig,
     RetentionConfig,
     load_config,
+    normalize_tags,
     resolve_dimension,
 )
 
@@ -31,6 +34,8 @@ def test_missing_config_returns_spec_defaults(tmp_path: Path) -> None:
     assert cfg.behavior.auto_expand_window_on_page is False
     assert cfg.behavior.auto_expand_below_width == 120
     assert cfg.behavior.show_status_badge is True
+    assert cfg.behavior.ignore_hidden_sessions is True
+    assert cfg.behavior.ignore_session_prefixes == ("_",)
 
     assert cfg.geometry.position == "top-right"
     assert (cfg.geometry.compact_width, cfg.geometry.compact_height) == (56, 10)
@@ -237,3 +242,217 @@ def test_dataclasses_are_frozen(tmp_path: Path) -> None:
     cfg = load_config(path=tmp_path / "missing.toml", env={"HOME": str(tmp_path)})
     with pytest.raises(FrozenInstanceError):
         cfg.behavior.steal_focus = True  # type: ignore[misc]
+
+
+def test_hidden_session_config_valid_overrides(tmp_path: Path) -> None:
+    cfg_list = tmp_path / "list.toml"
+    cfg_list.write_text(
+        "[behavior]\n"
+        "ignore_hidden_sessions = false\n"
+        'ignore_session_prefixes = ["_", "popup-"]\n',
+        encoding="utf-8",
+    )
+    loaded = load_config(path=cfg_list, env={"HOME": str(tmp_path)})
+    assert loaded.behavior.ignore_hidden_sessions is False
+    assert loaded.behavior.ignore_session_prefixes == ("_", "popup-")
+
+    cfg_single = tmp_path / "single.toml"
+    cfg_single.write_text(
+        '[behavior]\nignore_session_prefixes = "tmp_"\n',
+        encoding="utf-8",
+    )
+    loaded_single = load_config(path=cfg_single, env={"HOME": str(tmp_path)})
+    assert loaded_single.behavior.ignore_hidden_sessions is True
+    assert loaded_single.behavior.ignore_session_prefixes == ("tmp_",)
+
+    cfg_empty = tmp_path / "empty.toml"
+    cfg_empty.write_text(
+        "[behavior]\nignore_session_prefixes = []\n",
+        encoding="utf-8",
+    )
+    loaded_empty = load_config(path=cfg_empty, env={"HOME": str(tmp_path)})
+    assert loaded_empty.behavior.ignore_hidden_sessions is True
+    assert loaded_empty.behavior.ignore_session_prefixes == ()
+
+
+@pytest.mark.parametrize(
+    "toml_line",
+    [
+        "ignore_hidden_sessions = 1",
+        'ignore_hidden_sessions = "false"',
+        'ignore_session_prefixes = ""',
+        'ignore_session_prefixes = [""]',
+        'ignore_session_prefixes = ["_", ""]',
+        "ignore_session_prefixes = [123]",
+        "ignore_session_prefixes = true",
+    ],
+)
+def test_hidden_session_config_invalid_values_warn_and_fallback(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], toml_line: str
+) -> None:
+    p = tmp_path / "bad_hidden.toml"
+    p.write_text(f"[behavior]\n{toml_line}\n", encoding="utf-8")
+    loaded = load_config(path=p, env={"HOME": str(tmp_path)})
+    assert loaded.behavior.ignore_hidden_sessions is True
+    assert loaded.behavior.ignore_session_prefixes == ("_",)
+    assert "config" in capsys.readouterr().err.lower()
+
+
+def test_rules_and_classifier_defaults_when_omitted(tmp_path: Path) -> None:
+    cfg = load_config(path=tmp_path / "missing.toml", env={"HOME": str(tmp_path)})
+    assert cfg.rules == ()
+    assert cfg.classifier == ClassifierConfig()
+    assert cfg.classifier.enabled is False
+    assert cfg.classifier.model == "gemini-3.5-flash-lite"
+    assert cfg.classifier.timeout_secs == 4.0
+    assert cfg.classifier.max_input_chars == 1200
+    assert cfg.classifier.auto_archive_enabled is True
+
+
+def test_rules_and_classifier_valid_toml_loading(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "rules.toml"
+    cfg_path.write_text(
+        "[classifier]\n"
+        "enabled = true\n"
+        'cli_bin = "~/bin/fake-cli"\n'
+        'model = "flash_lite"\n'
+        "timeout_secs = 2.5\n"
+        "max_input_chars = 600\n"
+        "auto_archive_enabled = false\n"
+        "\n"
+        "[[rules]]\n"
+        'name = "gtd-inbox-archive"\n'
+        'prefix = "gtd-inbox"\n'
+        'session = "gtd"\n'
+        'action = "archive"\n'
+        "\n"
+        "[[rules]]\n"
+        'name = "urgent-approval"\n'
+        'regex = "approval required"\n'
+        'window = "agent"\n'
+        'pane = "%7"\n'
+        'tag = "URGENT"\n'
+        "\n"
+        "[[rules]]\n"
+        'title_prefix = "GTD"\n'
+        "case_sensitive = true\n"
+        'tags = ["ops", "urgent", "OPS"]\n',
+        encoding="utf-8",
+    )
+    cfg = load_config(path=cfg_path, env={"HOME": str(tmp_path)})
+
+    assert cfg.classifier.enabled is True
+    assert cfg.classifier.cli_bin == str(tmp_path / "bin" / "fake-cli")
+    assert cfg.classifier.model == "flash_lite"
+    assert cfg.classifier.timeout_secs == 2.5
+    assert cfg.classifier.max_input_chars == 600
+    assert cfg.classifier.auto_archive_enabled is False
+
+    assert len(cfg.rules) == 3
+    assert cfg.rules[0] == FilterRule(
+        name="gtd-inbox-archive",
+        prefix="gtd-inbox",
+        session="gtd",
+        action="archive",
+        tags=(),
+    )
+    assert cfg.rules[1] == FilterRule(
+        name="urgent-approval",
+        regex="approval required",
+        window="agent",
+        pane="%7",
+        action="keep",
+        tags=("urgent",),
+    )
+    assert cfg.rules[2] == FilterRule(
+        name="",
+        title_prefix="GTD",
+        case_sensitive=True,
+        action="keep",
+        tags=("ops", "urgent"),
+    )
+    assert normalize_tags(["Urgent, ops", "urgent", "  "]) == ("urgent", "ops")
+
+
+def test_invalid_rules_are_skipped_without_dropping_valid_rules(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg_path = tmp_path / "mixed_rules.toml"
+    cfg_path.write_text(
+        # 1. Missing matchers -> skipped
+        "[[rules]]\n"
+        'name = "no-matcher"\n'
+        'action = "archive"\n'
+        # 2. Invalid regex -> skipped
+        "[[rules]]\n"
+        'name = "bad-regex"\n'
+        'regex = "[unclosed"\n'
+        'action = "archive"\n'
+        # 3. Empty matcher string -> skipped (must not widen match scope)
+        "[[rules]]\n"
+        'name = "empty-prefix"\n'
+        'prefix = ""\n'
+        'session = "gtd"\n'
+        'action = "archive"\n'
+        # 4. Invalid action -> skipped
+        "[[rules]]\n"
+        'name = "bad-action"\n'
+        'prefix = "x"\n'
+        'action = "delete"\n'
+        # 5. Missing action and tag -> skipped
+        "[[rules]]\n"
+        'name = "no-effect"\n'
+        'prefix = "x"\n'
+        # 6. Invalid tag type -> skipped
+        "[[rules]]\n"
+        'name = "bad-tag"\n'
+        'prefix = "x"\n'
+        "tag = 123\n"
+        # 7. Unknown matcher key typo alongside valid matcher -> skipped (must not widen scope)
+        "[[rules]]\n"
+        'name = "typo-key"\n'
+        'title = "gtd-inbox"\n'
+        'session = "gtd"\n'
+        'action = "archive"\n'
+        # 8. Invalid non-bool case_sensitive -> skipped (must not widen case-sensitive rule)
+        "[[rules]]\n"
+        'name = "bad-case-sensitive"\n'
+        'title_prefix = "GTD"\n'
+        'case_sensitive = "true"\n'
+        'action = "archive"\n'
+        # 9. Valid rule survives
+        "[[rules]]\n"
+        'name = "valid"\n'
+        'prefix = "gtd-inbox"\n'
+        'action = "archive"\n',
+        encoding="utf-8",
+    )
+    cfg = load_config(path=cfg_path, env={"HOME": str(tmp_path)})
+    err = capsys.readouterr().err
+    assert "config warning" in err.lower()
+    assert "unknown key" in err.lower()
+    assert "case_sensitive" in err.lower()
+    assert len(cfg.rules) == 1
+    assert cfg.rules[0].name == "valid"
+
+
+def test_invalid_rules_section_and_classifier_values_warn_and_fallback(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg_path = tmp_path / "bad_cls.toml"
+    cfg_path.write_text(
+        'rules = "not-a-list"\n'
+        "[classifier]\n"
+        "enabled = 1\n"
+        'cli_bin = ""\n'
+        'model = ""\n'
+        "timeout_secs = 0\n"
+        "max_input_chars = true\n"
+        'auto_archive_enabled = "yes"\n',
+        encoding="utf-8",
+    )
+    cfg = load_config(path=cfg_path, env={"HOME": str(tmp_path)})
+    err = capsys.readouterr().err
+    assert "config warning" in err.lower()
+    assert cfg.rules == ()
+    assert cfg.classifier == ClassifierConfig()

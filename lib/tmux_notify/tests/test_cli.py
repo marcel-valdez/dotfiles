@@ -13,6 +13,7 @@ import pytest
 from tmux_notify.cli import main
 from tmux_notify.config import load_config
 from tmux_notify.store import NotificationStore
+from tmux_notify.tmux_ctl import PaneOrigin
 
 
 def _setup_isolated_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
@@ -191,6 +192,19 @@ def test_toggle_follow_history_and_viewer_dispatch(
     assert main(["--follow"]) == 0
     ctl.follow_active_window.assert_called_once_with("/worktree/bin/tmux-notify")
 
+    # --follow with --window / --session forwards explicit hook targets
+    ctl.reset_mock()
+    assert main(["--follow", "--window", "@7"]) == 0
+    ctl.follow_active_window.assert_called_once_with(
+        "/worktree/bin/tmux-notify", target_window="@7", session=None
+    )
+
+    ctl.reset_mock()
+    assert main(["--follow", "--session", "tmp-shell"]) == 0
+    ctl.follow_active_window.assert_called_once_with(
+        "/worktree/bin/tmux-notify", target_window=None, session="tmp-shell"
+    )
+
     # --history with live tmux server opens separate floating pane (no recursion)
     ctl.reset_mock()
     ctl.is_server_running.return_value = True
@@ -260,6 +274,9 @@ def test_cli_validation_errors_and_setup_mode(
     for bad_argv in (
         ["--select-pane"],
         ["--session"],
+        ["--window"],
+        ["--window", "@1"],
+        ["--toggle", "--window", "@1"],
         ["--preview"],
         ["--preview", "abc"],
         ["--preview", "1", "notint"],
@@ -281,3 +298,210 @@ def test_cli_validation_errors_and_setup_mode(
     assert len(ran_cmds) == 1
     assert ran_cmds[0][0] == "bash"
     assert ran_cmds[0][1].endswith("scripts/setup_tmux_notify_venv.sh")
+
+
+def test_cli_stage1_auto_archive_skips_badge_and_viewer_while_keeping_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = _setup_isolated_env(monkeypatch, tmp_path)
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        "[[rules]]\n"
+        'name = "gtd-inbox-pulse"\n'
+        'prefix = "gtd-inbox"\n'
+        'action = "archive"\n'
+        "\n"
+        "[[rules]]\n"
+        'name = "gtd-session-window"\n'
+        'session = "gtd"\n'
+        'window = "inbox"\n'
+        'action = "archive"\n',
+        encoding="utf-8",
+    )
+
+    ctl = MagicMock()
+    ctl.get_pane_origin.return_value = PaneOrigin(
+        session="gtd", window_id="@3", window_name="inbox", pane_id="%11"
+    )
+    monkeypatch.setattr("tmux_notify.cli.TmuxController", lambda cfg: ctl)
+
+    # 1. Prefix rule archives silently: no badge sync, no viewer open/signal.
+    assert main(["gtd-inbox", "Processed 4 items"]) == 0
+    ctl.sync_unread_badge.assert_not_called()
+    ctl.sync_urgent_badge.assert_not_called()
+    ctl.open_or_signal_viewer.assert_not_called()
+
+    # 2. Session+window rule resolved via --select-pane archives silently too.
+    assert main(["--select-pane", "%11", "--", "Background sync", "Completed"]) == 0
+    ctl.sync_unread_badge.assert_not_called()
+    ctl.sync_urgent_badge.assert_not_called()
+    ctl.open_or_signal_viewer.assert_not_called()
+
+    cfg = load_config()
+    store = NotificationStore(db_path, cfg.retention)
+    assert store.list_active() == []
+    assert store.badge_counts() == (0, 0)
+    all_rows = store.list_all()
+    assert len(all_rows) == 2
+    assert all(row.is_archived for row in all_rows)
+    assert {row.title for row in all_rows} == {"gtd-inbox", "Background sync"}
+
+
+def test_cli_stage1_urgent_rule_and_explicit_tag_sync_urgent_badge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = _setup_isolated_env(monkeypatch, tmp_path)
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        "[[rules]]\n"
+        'name = "needs-input"\n'
+        'regex = "approval required|needs your input"\n'
+        'tag = "urgent"\n',
+        encoding="utf-8",
+    )
+
+    ctl = MagicMock()
+    monkeypatch.setattr("tmux_notify.cli.TmuxController", lambda cfg: ctl)
+
+    assert main(["Agent Blocked", "Approval required before running deploy"]) == 0
+    ctl.sync_unread_badge.assert_called_with(1)
+    ctl.sync_urgent_badge.assert_called_with(1)
+    ctl.open_or_signal_viewer.assert_called_once_with(
+        "/worktree/bin/tmux-notify", session=None
+    )
+
+    # Normal notification increments unread to 2 while keeping urgent at 1.
+    ctl.reset_mock()
+    assert main(["Build", "Done"]) == 0
+    ctl.sync_unread_badge.assert_called_with(2)
+    ctl.sync_urgent_badge.assert_called_with(1)
+
+    # Explicit --tag urgent increments urgent to 2.
+    ctl.reset_mock()
+    assert main(["--tag", "urgent", "--tag=ops", "--", "Manual", "Check me"]) == 0
+    ctl.sync_unread_badge.assert_called_with(3)
+    ctl.sync_urgent_badge.assert_called_with(2)
+
+    cfg = load_config()
+    store = NotificationStore(db_path, cfg.retention)
+    by_title = {row.title: row for row in store.list_active()}
+    assert by_title["Agent Blocked"].tags == ("urgent",)
+    assert by_title["Build"].tags == ()
+    assert by_title["Manual"].tags == ("urgent", "ops")
+
+
+def test_cli_stage2_classifier_integration_and_tag_validation_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    db_path = _setup_isolated_env(monkeypatch, tmp_path)
+    fake_cli = tmp_path / "fake_flash_lite.sh"
+    fake_cli.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        '  *"BLOCKED_APPROVAL"*) printf \'{"structured_output":{"classification":"urgent"}}\\n\' ;;\n'
+        '  *"LOW_SIGNAL_PULSE"*) printf \'{"structured_output":{"classification":"auto_archive"}}\\n\' ;;\n'
+        '  *) printf \'{"structured_output":{"classification":"normal"}}\\n\' ;;\n'
+        "esac\n",
+        encoding="utf-8",
+    )
+    os.chmod(fake_cli, 0o700)
+
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        "[classifier]\n"
+        "enabled = true\n"
+        f'cli_bin = "{fake_cli}"\n'
+        "timeout_secs = 3.0\n",
+        encoding="utf-8",
+    )
+
+    ctl = MagicMock()
+    ctl.get_pane_origin.return_value = None
+    monkeypatch.setattr("tmux_notify.cli.TmuxController", lambda cfg: ctl)
+
+    assert main(["LowSignal", "LOW_SIGNAL_PULSE"]) == 0
+    ctl.sync_unread_badge.assert_not_called()
+    ctl.open_or_signal_viewer.assert_not_called()
+
+    assert main(["ApprovalGate", "BLOCKED_APPROVAL"]) == 0
+    ctl.sync_unread_badge.assert_called_with(1)
+    ctl.sync_urgent_badge.assert_called_with(1)
+    ctl.open_or_signal_viewer.assert_called_once()
+
+    cfg = load_config()
+    store = NotificationStore(db_path, cfg.retention)
+    active = store.list_active()
+    assert len(active) == 1
+    assert active[0].title == "ApprovalGate"
+    assert active[0].is_urgent is True
+
+    # Invalid --tag combinations return exit code 2.
+    for bad_argv in (
+        ["--tag"],
+        ["--tag", "  "],
+        ["--tag="],
+        ["--tag", ",,"],
+        ["--toggle", "--tag", "urgent"],
+    ):
+        rc = main(bad_argv)
+        assert rc == 2, f"expected exit 2 for {bad_argv}, got {rc}"
+        assert capsys.readouterr().err
+
+
+def test_cli_pane_rule_resolves_pane_from_session_and_explicit_urgent_skips_stage2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = _setup_isolated_env(monkeypatch, tmp_path)
+    boom_cli = tmp_path / "boom_cli.sh"
+    boom_cli.write_text(
+        '#!/bin/sh\nprintf \'{"structured_output":{"classification":"auto_archive"}}\\n\'\n',
+        encoding="utf-8",
+    )
+    os.chmod(boom_cli, 0o700)
+
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        "[classifier]\n"
+        "enabled = true\n"
+        f'cli_bin = "{boom_cli}"\n'
+        "timeout_secs = 2.0\n"
+        "\n"
+        "[[rules]]\n"
+        'name = "pane-only-archive"\n'
+        'pane = "%7"\n'
+        'action = "archive"\n',
+        encoding="utf-8",
+    )
+
+    ctl = MagicMock()
+    ctl.get_pane_origin.return_value = PaneOrigin(
+        session="gtd", window_id="@3", window_name="inbox", pane_id="%7"
+    )
+    monkeypatch.setattr("tmux_notify.cli.TmuxController", lambda cfg: ctl)
+
+    # 1. --session without --select-pane resolves active pane %7 -> Stage 1 archives.
+    assert main(["--session", "gtd", "--", "Pulse", "Quiet"]) == 0
+    ctl.get_pane_origin.assert_called_once_with(pane_id=None, session="gtd")
+    ctl.open_or_signal_viewer.assert_not_called()
+
+    # 2. Explicit --tag urgent skips Stage 2 (cannot be auto-archived by boom_cli)
+    #    and skips unnecessary get_pane_origin when --select-pane satisfies pane rule.
+    ctl.reset_mock()
+    assert (
+        main(["--select-pane", "%9", "--tag", "urgent", "--", "Cron", "Manual check"])
+        == 0
+    )
+    ctl.get_pane_origin.assert_not_called()
+    ctl.sync_unread_badge.assert_called_with(1)
+    ctl.sync_urgent_badge.assert_called_with(1)
+    ctl.open_or_signal_viewer.assert_called_once()
+
+    cfg = load_config()
+    store = NotificationStore(db_path, cfg.retention)
+    active = store.list_active()
+    assert len(active) == 1
+    assert active[0].title == "Cron"
+    assert active[0].is_urgent is True
+    assert active[0].is_archived is False

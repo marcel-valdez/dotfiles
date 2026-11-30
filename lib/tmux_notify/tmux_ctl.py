@@ -21,6 +21,7 @@ from tmux_notify.config import NotifyConfig, resolve_dimension
 _FLOATING_VERSION_RE = re.compile(
     r"^(([4-9]|[1-9][0-9]+)\.|3\.([89]|[1-9][0-9]+)|next-3\.([89]|[1-9][0-9]+)|next-[4-9]|master)"
 )
+_TMUX_ID_RE = re.compile(r"^[$@%]\d+$")
 
 _TMUX_TIMEOUT_SEC = 3.0
 _PS_TIMEOUT_SEC = 2.0
@@ -71,6 +72,16 @@ class ViewerUIState:
 
 
 @dataclass(frozen=True, **DATACLASS_SLOTS)
+class PaneOrigin:
+    """Resolved tmux session, window, and pane coordinates for an origin target."""
+
+    session: str | None = None
+    window_id: str | None = None
+    window_name: str | None = None
+    pane_id: str | None = None
+
+
+@dataclass(frozen=True, **DATACLASS_SLOTS)
 class _CmdResult:
     returncode: int
     stdout: str = ""
@@ -110,6 +121,20 @@ def _parse_int_tokens(text: str, count: int) -> tuple[int, ...] | None:
 
 def _is_strict_int(val: object) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _format_exact_session_target(target: str) -> str:
+    """Format a plain tmux session name as an exact ``=name:`` target.
+
+    Preserves tmux IDs (``$0``, ``@1``, ``%2``) and already-qualified targets
+    containing ``:``; ensures ``=name`` targets carry a trailing ``:`` as
+    required by tmux ``display-message`` and ``set-option``.
+    """
+    if not target or _TMUX_ID_RE.match(target) or ":" in target:
+        return target
+    if target.startswith("="):
+        return f"{target}:"
+    return f"={target}:"
 
 
 class TmuxController:
@@ -200,6 +225,90 @@ class TmuxController:
             return
         safe_count = max(0, int(count))
         self._run(["set-option", "-g", "@notify_unread", str(safe_count)])
+
+    def sync_urgent_badge(self, count: int) -> None:
+        """Sync unread urgent notification count to tmux global option @notify_urgent.
+
+        Args:
+            count: Number of active unread notifications tagged ``urgent``.
+
+        Usage Example:
+            >>> ctl.sync_urgent_badge(2)
+        """
+        if not self.cfg.behavior.show_status_badge:
+            return
+        safe_count = max(0, int(count))
+        self._run(["set-option", "-g", "@notify_urgent", str(safe_count)])
+
+    def get_pane_origin(
+        self,
+        pane_id: str | None = None,
+        *,
+        session: str | None = None,
+    ) -> PaneOrigin | None:
+        """Resolve originating tmux session/window/pane metadata for *pane_id* or *session*.
+
+        Tries *pane_id* first when provided, falling back to *session* if
+        *pane_id* is missing or no longer exists.
+
+        Args:
+            pane_id: Optional tmux pane ID (e.g. ``"%12"``). Takes precedence
+                over *session* when supplied.
+            session: Optional tmux session name fallback when no pane ID is known
+                or *pane_id* cannot be resolved.
+
+        Returns:
+            ``PaneOrigin`` with resolved metadata, or ``None`` if neither target
+            was given or tmux could not resolve it.
+
+        Usage Example:
+            >>> origin = ctl.get_pane_origin(pane_id="%12")
+            >>> origin.session if origin else None
+            'gtd'
+        """
+        targets: list[str] = []
+        if pane_id:
+            targets.append(pane_id)
+        if session and session != pane_id:
+            targets.append(session)
+        if not targets:
+            return None
+
+        for target in targets:
+            formatted_target = _format_exact_session_target(target)
+            res = self._run(
+                [
+                    "display-message",
+                    "-t",
+                    formatted_target,
+                    "-p",
+                    "#{session_name}\t#{window_id}\t#{window_name}\t#{pane_id}",
+                ]
+            )
+            if res.returncode != 0:
+                continue
+            parts = res.stdout.rstrip("\r\n").split("\t")
+            if len(parts) < 4:
+                continue
+            resolved_session = parts[0].strip() or None
+            resolved_window_id = parts[1].strip() or None
+            resolved_window_name = parts[2].strip() or None
+            resolved_pane_id = parts[3].strip() or None
+            if any(
+                (
+                    resolved_session,
+                    resolved_window_id,
+                    resolved_window_name,
+                    resolved_pane_id,
+                )
+            ):
+                return PaneOrigin(
+                    session=resolved_session,
+                    window_id=resolved_window_id,
+                    window_name=resolved_window_name,
+                    pane_id=resolved_pane_id,
+                )
+        return None
 
     def set_viewer_open(self, is_open: bool, pane_id: str | None = None) -> None:
         """Update @notify_open and @notify_viewer_pane tmux global options."""
@@ -321,48 +430,192 @@ class TmuxController:
         """Delete transient viewer UI state file if present."""
         self._ui_state_path.unlink(missing_ok=True)
 
-    def _client_rows(self, fmt: str, expected_cols: int) -> list[list[str]]:
-        lc = self._run(["list-clients", "-F", f"#{{client_activity}}\t{fmt}"])
+    def is_hidden_session(self, session_name: str, hidden_flag: str = "") -> bool:
+        """Return True when *session_name* or *@hidden* marks a session as hidden.
+
+        Args:
+            session_name: Tmux session name (e.g. ``"_jetski_sidebar_h_1_1_1"``).
+            hidden_flag: Raw value of the session's ``@hidden`` option.
+
+        Returns:
+            ``True`` if ``behavior.ignore_hidden_sessions`` is enabled and the
+            session either has ``@hidden == "1"`` or starts with a configured
+            prefix in ``behavior.ignore_session_prefixes``.
+
+        Usage Example:
+            >>> ctl.is_hidden_session("_scratch")
+            True
+            >>> ctl.is_hidden_session("work", hidden_flag="1")
+            True
+            >>> ctl.is_hidden_session("work")
+            False
+        """
+        if not self.cfg.behavior.ignore_hidden_sessions:
+            return False
+        if hidden_flag.strip() == "1":
+            return True
+        if session_name and any(
+            prefix and session_name.startswith(prefix)
+            for prefix in self.cfg.behavior.ignore_session_prefixes
+        ):
+            return True
+        return False
+
+    def _query_all_clients(
+        self, fmt: str, expected_cols: int
+    ) -> tuple[bool, list[tuple[list[str], str, str]]]:
+        """List all attached clients sorted by recency with (fields, session_name, @hidden)."""
+        lc = self._run(
+            [
+                "list-clients",
+                "-F",
+                f"#{{client_activity}}\t{fmt}\t#{{session_name}}\t#{{@hidden}}",
+            ]
+        )
         if lc.returncode != 0 or not lc.stdout.strip():
-            return []
-        rows: list[tuple[int, list[str]]] = []
+            return (False, [])
+
+        rows: list[tuple[int, list[str], str, str]] = []
+        min_cols = expected_cols + 3
         for line in lc.stdout.splitlines():
-            parts = line.split("\t")
-            if len(parts) < expected_cols + 1:
+            if not line:
                 continue
+            parts = line.split("\t")
+            if len(parts) < min_cols:
+                continue
+            session_name = parts[1 + expected_cols]
+            hidden_flag = parts[2 + expected_cols]
             try:
-                act = int(parts[0] or "0")
+                activity_ts = int(parts[0] or "0")
             except ValueError:
-                act = 0
-            rows.append((act, parts[1 : 1 + expected_cols]))
+                activity_ts = 0
+            rows.append((activity_ts, parts[1 : 1 + expected_cols], session_name, hidden_flag))
+
+        if not rows:
+            return (False, [])
         rows.sort(key=lambda item: item[0], reverse=True)
-        return [fields for _, fields in rows]
+        return (True, [(fields, sess, hidden) for _, fields, sess, hidden in rows])
+
+    def _query_clients(self, fmt: str, expected_cols: int) -> tuple[bool, list[list[str]]]:
+        """List attached clients sorted by recency, excluding hidden sessions."""
+        saw_any_client, all_rows = self._query_all_clients(fmt, expected_cols)
+        visible_rows = [
+            fields
+            for fields, session_name, hidden_flag in all_rows
+            if not self.is_hidden_session(session_name, hidden_flag)
+        ]
+        return (saw_any_client, visible_rows)
+
+    def _client_rows(self, fmt: str, expected_cols: int) -> list[list[str]]:
+        return self._query_clients(fmt, expected_cols)[1]
+
+    def _resolve_active_client(self) -> tuple[bool, str | None]:
+        """Return (saw_any_client, most_recent_visible_client_name)."""
+        saw_any_client, visible_clients = self._query_clients("#{client_name}", 1)
+        for fields in visible_clients:
+            client_name = fields[0].strip()
+            if client_name:
+                return (saw_any_client, client_name)
+        return (saw_any_client, None)
+
+    def _query_target_window_info(
+        self, target: str | None = None
+    ) -> tuple[str, str, str] | None:
+        """Query (window_id, session_name, @hidden) for *target* or the current target."""
+        target_args = ["-t", _format_exact_session_target(target)] if target else []
+        res = self._run(
+            [
+                "display-message",
+                *target_args,
+                "-p",
+                "#{window_id}\t#{session_name}\t#{@hidden}",
+            ]
+        )
+        if res.returncode != 0:
+            return None
+        # Preserve trailing empty @hidden tab field by stripping only line endings.
+        parts = res.stdout.rstrip("\r\n").split("\t")
+        if len(parts) < 3:
+            return None
+        win_id = parts[0].strip()
+        if not win_id:
+            return None
+        return (win_id, parts[1], parts[2].strip())
 
     def get_client_size(self, session: str | None = None) -> tuple[int, int]:
-        """Return active client (width, height), falling back to window size or (80, 24)."""
-        target_args = ["-t", session] if session else []
-        res = self._run(
-            ["display-message", *target_args, "-p", "#{client_width} #{client_height}"]
-        )
-        if res.returncode == 0:
-            dims = _parse_int_tokens(res.stdout, 2)
-            if dims is not None and dims[0] > 0 and dims[1] > 0:
-                return (dims[0], dims[1])
+        """Return active non-hidden client (width, height), falling back to window size or (80, 24)."""
+        if session is not None:
+            info = self._query_target_window_info(session)
+            if info is not None:
+                if self.is_hidden_session(info[1], info[2]):
+                    session = None
+                else:
+                    resolved_session = info[1]
+            elif self.is_hidden_session(session, ""):
+                session = None
+            else:
+                resolved_session = session.lstrip("=").rstrip(":")
 
-        if session is None:
-            for fields in self._client_rows("#{client_width}\t#{client_height}", 2):
-                try:
-                    cw, ch = int(fields[0]), int(fields[1])
-                except ValueError:
-                    continue
-                if cw > 0 and ch > 0:
-                    return (cw, ch)
+            if session is not None:
+                # Match an attached non-hidden client on this exact session so detached
+                # sessions never inherit #{client_width} from an unrelated narrow sidebar.
+                _, all_clients = self._query_all_clients(
+                    "#{client_width}\t#{client_height}", 2
+                )
+                for fields, sess_name, hidden_flag in all_clients:
+                    if sess_name != resolved_session or self.is_hidden_session(
+                        sess_name, hidden_flag
+                    ):
+                        continue
+                    try:
+                        cw, ch = int(fields[0]), int(fields[1])
+                    except ValueError:
+                        continue
+                    if cw > 0 and ch > 0:
+                        return (cw, ch)
 
-        win_res = self._run(
-            ["display-message", *target_args, "-p", "#{window_width} #{window_height}"]
+                win_res = self._run(
+                    [
+                        "display-message",
+                        "-t",
+                        _format_exact_session_target(session),
+                        "-p",
+                        "#{window_width} #{window_height}",
+                    ]
+                )
+                if win_res.returncode == 0:
+                    dims = _parse_int_tokens(win_res.stdout, 2)
+                    if dims is not None and dims[0] > 0 and dims[1] > 0:
+                        return (dims[0], dims[1])
+                return _DEFAULT_CLIENT_SIZE
+
+        # Prefer the most recently active non-hidden attached client's dimensions so
+        # narrow sidebars or hidden popups never shrink the notification pane.
+        saw_any_client, visible_clients = self._query_clients(
+            "#{client_width}\t#{client_height}", 2
         )
-        if win_res.returncode == 0:
-            dims = _parse_int_tokens(win_res.stdout, 2)
+        for fields in visible_clients:
+            try:
+                cw, ch = int(fields[0]), int(fields[1])
+            except ValueError:
+                continue
+            if cw > 0 and ch > 0:
+                return (cw, ch)
+        if saw_any_client:
+            return _DEFAULT_CLIENT_SIZE
+
+        # Detached server fallback: query current target only if its session is visible.
+        for dim_fmt in (
+            "#{client_width}\t#{client_height}\t#{session_name}\t#{@hidden}",
+            "#{window_width}\t#{window_height}\t#{session_name}\t#{@hidden}",
+        ):
+            res = self._run(["display-message", "-p", dim_fmt])
+            if res.returncode != 0:
+                continue
+            parts = res.stdout.rstrip("\r\n").split("\t")
+            if len(parts) < 4 or self.is_hidden_session(parts[2], parts[3]):
+                continue
+            dims = _parse_int_tokens(f"{parts[0]} {parts[1]}", 2)
             if dims is not None and dims[0] > 0 and dims[1] > 0:
                 return (dims[0], dims[1])
 
@@ -370,17 +623,30 @@ class TmuxController:
 
     def _active_window_id(self, session: str | None = None) -> str:
         if session:
-            res = self._run(["display-message", "-t", session, "-p", "#{window_id}"])
-            return res.stdout.strip() if res.returncode == 0 else ""
+            info = self._query_target_window_info(session)
+            if info is not None:
+                win_id, session_name, hidden_flag = info
+                if not self.is_hidden_session(session_name, hidden_flag):
+                    return win_id
+            elif not self.is_hidden_session(session, ""):
+                return ""
 
-        # Prefer the most recently active attached client's window over detached sessions.
-        for fields in self._client_rows("#{window_id}", 1):
+        # Prefer the most recently active non-hidden attached client's window over
+        # hidden utility/sidebar sessions and detached sessions.
+        saw_any_client, visible_clients = self._query_clients("#{window_id}", 1)
+        for fields in visible_clients:
             win_id = fields[0].strip()
             if win_id:
                 return win_id
+        if saw_any_client:
+            return ""
 
-        res = self._run(["display-message", "-p", "#{window_id}"])
-        return res.stdout.strip() if res.returncode == 0 else ""
+        info = self._query_target_window_info()
+        if info is not None:
+            win_id, session_name, hidden_flag = info
+            if not self.is_hidden_session(session_name, hidden_flag):
+                return win_id
+        return ""
 
     def _find_viewer_pane(
         self,
@@ -514,11 +780,14 @@ class TmuxController:
         width: int,
         height: int,
         title: str,
+        client: str | None = None,
     ) -> None:
         cmd_str = shlex.join(cmd_args)
-        self._run_bg(
+        args = ["display-popup"]
+        if client:
+            args.extend(["-c", client])
+        args.extend(
             [
-                "display-popup",
                 "-E",
                 "-w",
                 str(width),
@@ -529,6 +798,7 @@ class TmuxController:
                 cmd_str,
             ]
         )
+        self._run_bg(args)
 
     def _spawn_floating_viewer(
         self,
@@ -604,8 +874,16 @@ class TmuxController:
         focus = force_focus or self.cfg.behavior.steal_focus
         if is_floating_supported(version):
             target_win = self._active_window_id(session=session)
+            if not target_win:
+                # No non-hidden target window is available (e.g. only sidebar/hidden
+                # sessions are attached). Refresh any already-docked viewer without
+                # spawning a new floating pane inside a hidden session.
+                if self._find_viewer_pane(window_only=False, target_window="") is not None:
+                    self.signal_live_viewers()
+                return
+
             existing = self._find_viewer_pane(
-                window_only=True, target_window=target_win or None
+                window_only=True, target_window=target_win
             )
             if existing is not None:
                 pane_id, _, is_active = existing
@@ -614,14 +892,14 @@ class TmuxController:
                     self._run(["select-pane", "-t", pane_id])
                 return
 
-            anywhere = self._find_viewer_pane(window_only=False)
+            anywhere = self._find_viewer_pane(window_only=False, target_window=target_win)
             if anywhere is not None:
                 old_pane_id, _, _ = anywhere
                 if self.cfg.behavior.follow_window or force_focus:
                     self._transfer_viewer_to_window(
                         self_bin,
                         old_pane_id=old_pane_id,
-                        target_window=target_win or session,
+                        target_window=target_win,
                         focus=focus,
                         session=session,
                     )
@@ -633,7 +911,7 @@ class TmuxController:
             w, h = self._compact_dimensions(session=session)
             self._spawn_floating_viewer(
                 self_bin,
-                target_window=target_win or session,
+                target_window=target_win,
                 focus=focus,
                 width=w,
                 height=h,
@@ -643,12 +921,24 @@ class TmuxController:
 
         if self.signal_live_viewers() > 0:
             return
-        w, h = self._compact_dimensions(session=session)
+        saw_any_client, client_name = self._resolve_active_client()
+        if saw_any_client and client_name is None:
+            return
+        if not saw_any_client:
+            info = self._query_target_window_info(session)
+            if info is not None and self.is_hidden_session(info[1], info[2]):
+                return
+            if info is None and session is not None and self.is_hidden_session(session, ""):
+                return
+        # When targeting an attached non-hidden client via display-popup -c, size
+        # the popup against that client rather than a detached --session target.
+        w, h = self._compact_dimensions(session=None if client_name else session)
         self._launch_popup(
             [self_bin, "--viewer", "--popup-mode"],
             width=w,
             height=h,
             title="Notifications",
+            client=client_name,
         )
 
     def toggle_viewer(self, self_bin: str, has_active: bool) -> None:
@@ -659,8 +949,10 @@ class TmuxController:
 
         if is_floating_supported(version):
             active_win = self._active_window_id()
+            if not active_win:
+                return
             on_window = self._find_viewer_pane(
-                window_only=True, target_window=active_win or None
+                window_only=True, target_window=active_win
             )
             if on_window is not None:
                 pane_id, _, is_active = on_window
@@ -672,13 +964,13 @@ class TmuxController:
                     self._run(["select-pane", "-t", pane_id])
                 return
 
-            anywhere = self._find_viewer_pane(window_only=False)
+            anywhere = self._find_viewer_pane(window_only=False, target_window=active_win)
             if anywhere is not None:
                 old_pane_id, _, _ = anywhere
                 self._transfer_viewer_to_window(
                     self_bin,
                     old_pane_id=old_pane_id,
-                    target_window=active_win or None,
+                    target_window=active_win,
                     focus=True,
                 )
                 return
@@ -694,8 +986,14 @@ class TmuxController:
         else:
             self.open_history_pane(self_bin)
 
-    def follow_active_window(self, self_bin: str) -> bool:
-        """Move open viewer floating pane onto newly active window without unzooming."""
+    def follow_active_window(
+        self,
+        self_bin: str,
+        *,
+        target_window: str | None = None,
+        session: str | None = None,
+    ) -> bool:
+        """Move open viewer floating pane onto newly active non-hidden window without unzooming."""
         if not self.cfg.behavior.follow_window:
             return False
         if not self.supports_floating():
@@ -703,14 +1001,55 @@ class TmuxController:
         if self.get_option("@notify_open") != "1":
             return False
 
-        active_win = self._active_window_id()
-        if not active_win:
-            return False
+        # Resolve the follow destination: when the tmux hook supplies the exact
+        # event window/session, reject hidden or detached targets directly so we
+        # never yank the viewer onto an unrelated idle work client.
+        size_session: str | None = None
+        if target_window:
+            saw_any_client, all_clients = self._query_all_clients("#{window_id}", 1)
+            if saw_any_client:
+                matching = [
+                    (sess_name, hidden_flag)
+                    for fields, sess_name, hidden_flag in all_clients
+                    if fields[0].strip() == target_window
+                ]
+                if not matching:
+                    return False
+                visible_session = next(
+                    (
+                        sess_name
+                        for sess_name, hidden_flag in matching
+                        if not self.is_hidden_session(sess_name, hidden_flag)
+                    ),
+                    None,
+                )
+                if visible_session is None:
+                    return False
+                active_win = target_window
+                size_session = visible_session
+            else:
+                info = self._query_target_window_info(target_window)
+                if info is None or self.is_hidden_session(info[1], info[2]):
+                    return False
+                active_win = info[0]
+                size_session = info[1]
+        elif session:
+            info = self._query_target_window_info(session)
+            if info is None or self.is_hidden_session(info[1], info[2]):
+                return False
+            active_win = info[0]
+            size_session = info[1]
+        else:
+            # Resolve the most recently active non-hidden window; returns "" when only
+            # hidden utility/sidebar sessions are active so the pane stays docked.
+            active_win = self._active_window_id()
+            if not active_win:
+                return False
 
         if self._find_viewer_pane(window_only=True, target_window=active_win) is not None:
             return False
 
-        anywhere = self._find_viewer_pane(window_only=False)
+        anywhere = self._find_viewer_pane(window_only=False, target_window=active_win)
         if anywhere is None:
             self.set_viewer_open(False)
             self.clear_ui_state()
@@ -722,6 +1061,7 @@ class TmuxController:
             old_pane_id=old_pane_id,
             target_window=active_win,
             focus=False,
+            session=size_session,
         )
         return new_pane_id is not None
 
@@ -782,7 +1122,7 @@ class TmuxController:
         return None
 
     def jump_to_pane(self, pane_id: str) -> bool:
-        """Verify *pane_id* exists across all sessions and switch client/focus to it."""
+        """Verify *pane_id* exists across all sessions and switch a non-hidden client to it."""
         if not pane_id:
             return False
         res = self._run(["list-panes", "-a", "-F", "#{pane_id}"])
@@ -792,7 +1132,17 @@ class TmuxController:
         if pane_id not in panes:
             return False
 
-        self._run(["switch-client", "-t", pane_id])
+        # Target the most recently active non-hidden client so jumping from a
+        # notification never hijacks a narrow _jetski_sidebar_* or hidden client.
+        saw_any_client, client_name = self._resolve_active_client()
+        if saw_any_client and client_name is None:
+            return False
+        switch_args = (
+            ["switch-client", "-c", client_name, "-t", pane_id]
+            if client_name
+            else ["switch-client", "-t", pane_id]
+        )
+        self._run(switch_args)
         sel = self._run(["select-pane", "-t", pane_id])
         return sel.returncode == 0
 
@@ -802,15 +1152,16 @@ class TmuxController:
         if not version:
             return
 
-        client_w, client_h = self.get_client_size()
-        w = resolve_dimension(self.cfg.geometry.history_width, client_w, minimum=1)
-        h = resolve_dimension(self.cfg.geometry.history_height, client_h, minimum=1)
-
         if is_floating_supported(version):
             active_win = self._active_window_id()
+            if not active_win:
+                return
+            client_w, client_h = self.get_client_size()
+            w = resolve_dimension(self.cfg.geometry.history_width, client_w, minimum=1)
+            h = resolve_dimension(self.cfg.geometry.history_height, client_h, minimum=1)
             self._launch_floating_pane(
                 [self_bin, "--history", "--inline"],
-                target_window=active_win or None,
+                target_window=active_win,
                 focus=True,
                 width=w,
                 height=h,
@@ -819,9 +1170,20 @@ class TmuxController:
             )
             return
 
+        saw_any_client, client_name = self._resolve_active_client()
+        if saw_any_client and client_name is None:
+            return
+        if not saw_any_client:
+            info = self._query_target_window_info()
+            if info is not None and self.is_hidden_session(info[1], info[2]):
+                return
+        client_w, client_h = self.get_client_size()
+        w = resolve_dimension(self.cfg.geometry.history_width, client_w, minimum=1)
+        h = resolve_dimension(self.cfg.geometry.history_height, client_h, minimum=1)
         self._launch_popup(
             [self_bin, "--history", "--inline"],
             width=w,
             height=h,
             title="Notification History",
+            client=client_name,
         )

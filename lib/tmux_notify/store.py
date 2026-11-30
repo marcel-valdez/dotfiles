@@ -11,10 +11,12 @@ import time
 from typing import TypeVar
 
 from tmux_notify._compat import DATACLASS_SLOTS
-from tmux_notify.config import RetentionConfig
+from tmux_notify.config import RetentionConfig, normalize_tags
 from tmux_notify.sanitize import sanitize_text, sanitize_title
 
 _T = TypeVar("_T")
+
+_URGENT_SQL_EXPR = "((',' || tags || ',') LIKE '%,urgent,%')"
 
 _SCHEMA_STATEMENTS = (
     """
@@ -28,7 +30,8 @@ _SCHEMA_STATEMENTS = (
         is_read INTEGER NOT NULL DEFAULT 0,
         is_archived INTEGER NOT NULL DEFAULT 0,
         read_at REAL,
-        archived_at REAL
+        archived_at REAL,
+        tags TEXT NOT NULL DEFAULT ''
     )
     """,
     """
@@ -61,13 +64,30 @@ class Notification:
     is_archived: bool
     read_at: float | None
     archived_at: float | None
+    tags: tuple[str, ...] = ()
+
+    @property
+    def is_urgent(self) -> bool:
+        """Return True when this notification carries the ``urgent`` tag."""
+        return "urgent" in self.tags
 
 
 def _resolve_now(now: float | None) -> float:
     return time.time() if now is None else float(now)
 
 
+def _serialize_tags(tags: Sequence[str]) -> str:
+    return ",".join(normalize_tags(tags))
+
+
+def _deserialize_tags(raw: str | None) -> tuple[str, ...]:
+    if not raw:
+        return ()
+    return normalize_tags([raw])
+
+
 def _row_to_notification(row: sqlite3.Row) -> Notification:
+    raw_tags = row["tags"] if "tags" in row.keys() else ""
     return Notification(
         id=int(row["id"]),
         created_at=float(row["created_at"]),
@@ -81,6 +101,7 @@ def _row_to_notification(row: sqlite3.Row) -> Notification:
         archived_at=(
             float(row["archived_at"]) if row["archived_at"] is not None else None
         ),
+        tags=_deserialize_tags(raw_tags),
     )
 
 
@@ -151,6 +172,15 @@ class NotificationStore:
         def _apply(conn: sqlite3.Connection) -> None:
             for stmt in _SCHEMA_STATEMENTS:
                 conn.execute(stmt)
+            # Backward-compatible schema migration for pre-tag notification DBs.
+            existing_cols = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info(notifications)").fetchall()
+            }
+            if "tags" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE notifications ADD COLUMN tags TEXT NOT NULL DEFAULT ''"
+                )
 
         self._execute_with_retry(_apply, write=True, init_wal=True)
 
@@ -208,21 +238,57 @@ class NotificationStore:
         source_pane: str | None = None,
         source_session: str | None = None,
         now: float | None = None,
+        *,
+        is_archived: bool = False,
+        tags: Sequence[str] = (),
     ) -> Notification:
-        """Sanitize and insert a notification, enforcing retention atomically."""
+        """Sanitize and insert a notification, enforcing retention atomically.
+
+        Args:
+            title: Notification title (defaults to ``"NOTIFICATION"`` if blank).
+            message: Notification body text.
+            source_pane: Optional originating tmux pane ID (e.g. ``"%12"``).
+            source_session: Optional originating tmux session name.
+            now: Optional epoch timestamp override for deterministic tests.
+            is_archived: When ``True``, inserts the notification already
+                archived (``is_archived=1``, ``archived_at=now``) so it stays
+                in history without incrementing unread counts.
+            tags: Optional sequence of tag tokens (e.g. ``("urgent",)``).
+
+        Returns:
+            The persisted ``Notification`` record.
+
+        Usage Example:
+            >>> notif = store.insert("gtd-inbox", "Synced", is_archived=True)
+            >>> notif.is_archived
+            True
+        """
         ts = _resolve_now(now)
         clean_title = sanitize_title(title) or "NOTIFICATION"
         clean_message = sanitize_text(message)
+        archived_int = 1 if is_archived else 0
+        archived_at = ts if is_archived else None
+        tags_str = _serialize_tags(tags)
 
         def _tx(conn: sqlite3.Connection) -> Notification:
             cur = conn.execute(
                 """
                 INSERT INTO notifications (
-                    created_at, title, message, source_pane, source_session
+                    created_at, title, message, source_pane, source_session,
+                    is_archived, archived_at, tags
                 )
-                VALUES (?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (ts, clean_title, clean_message, source_pane, source_session),
+                (
+                    ts,
+                    clean_title,
+                    clean_message,
+                    source_pane,
+                    source_session,
+                    archived_int,
+                    archived_at,
+                    tags_str,
+                ),
             )
             notif_id = cur.lastrowid
             row = conn.execute(
@@ -242,16 +308,20 @@ class NotificationStore:
         return self._run_write(lambda conn: self._apply_retention_in_tx(conn, ts))
 
     def list_active(self, now: float | None = None) -> list[Notification]:
-        """Return unarchived notifications ordered unread-newest then read-newest."""
+        """Return unarchived notifications ordered urgent-first within unread then read."""
         ts = _resolve_now(now)
 
         def _tx(conn: sqlite3.Connection) -> list[Notification]:
             self._apply_retention_in_tx(conn, ts)
             rows = conn.execute(
-                """
+                f"""
                 SELECT * FROM notifications
                 WHERE is_archived = 0
-                ORDER BY is_read ASC, created_at DESC, id DESC
+                ORDER BY
+                    is_read ASC,
+                    CASE WHEN {_URGENT_SQL_EXPR} THEN 0 ELSE 1 END ASC,
+                    created_at DESC,
+                    id DESC
                 """
             ).fetchall()
             return [_row_to_notification(row) for row in rows]
@@ -288,17 +358,45 @@ class NotificationStore:
 
     def unread_count(self, now: float | None = None) -> int:
         """Return count of active unread notifications after applying retention."""
+        return self.badge_counts(now=now)[0]
+
+    def urgent_count(self, now: float | None = None) -> int:
+        """Return count of active unread urgent notifications after applying retention."""
+        return self.badge_counts(now=now)[1]
+
+    def badge_counts(self, now: float | None = None) -> tuple[int, int]:
+        """Return ``(unread_count, urgent_unread_count)`` atomically after retention.
+
+        Args:
+            now: Optional epoch timestamp override for deterministic tests.
+
+        Returns:
+            Tuple ``(total_unread, urgent_unread)`` for active notifications.
+
+        Usage Example:
+            >>> unread, urgent = store.badge_counts()
+            >>> urgent <= unread
+            True
+        """
         ts = _resolve_now(now)
 
-        def _tx(conn: sqlite3.Connection) -> int:
+        def _tx(conn: sqlite3.Connection) -> tuple[int, int]:
             self._apply_retention_in_tx(conn, ts)
             row = conn.execute(
-                """
-                SELECT COUNT(*) AS cnt FROM notifications
+                f"""
+                SELECT
+                    COUNT(*) AS unread_cnt,
+                    COALESCE(
+                        SUM(CASE WHEN {_URGENT_SQL_EXPR} THEN 1 ELSE 0 END),
+                        0
+                    ) AS urgent_cnt
+                FROM notifications
                 WHERE is_archived = 0 AND is_read = 0
                 """
             ).fetchone()
-            return int(row["cnt"]) if row is not None else 0
+            if row is None:
+                return (0, 0)
+            return (int(row["unread_cnt"]), int(row["urgent_cnt"]))
 
         return self._run_write(_tx)
 

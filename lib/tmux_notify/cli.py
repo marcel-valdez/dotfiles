@@ -11,9 +11,17 @@ import subprocess
 import sys
 
 from tmux_notify._compat import DATACLASS_SLOTS
-from tmux_notify.config import load_config
+from tmux_notify.classifier import (
+    NotificationContext,
+    decide_ingestion,
+    rules_need_origin,
+    rules_need_pane,
+    rules_need_session,
+    rules_need_window,
+)
+from tmux_notify.config import load_config, normalize_tags
 from tmux_notify.store import NotificationStore
-from tmux_notify.tmux_ctl import TmuxController
+from tmux_notify.tmux_ctl import PaneOrigin, TmuxController
 
 _DEFAULT_PREVIEW_COLS = 80
 _CONTROL_MODES: dict[str, str] = {
@@ -38,6 +46,8 @@ class _ParsedArgs:
     help_requested: bool
     select_pane: str | None
     session: str | None
+    window: str | None
+    tags: tuple[str, ...]
     positional: list[str]
 
 
@@ -88,6 +98,8 @@ def _parse_args(argv: Sequence[str]) -> _ParsedArgs | int:
     help_requested = False
     select_pane: str | None = None
     session: str | None = None
+    window: str | None = None
+    raw_tags: list[str] = []
     positional: list[str] = []
 
     i = 0
@@ -150,6 +162,36 @@ def _parse_args(argv: Sequence[str]) -> _ParsedArgs | int:
             i += 1
             continue
 
+        if arg == "--window":
+            if i + 1 >= n:
+                sys.stderr.write("tmux-notify: --window requires a window ID\n")
+                return 2
+            window = argv[i + 1]
+            i += 2
+            continue
+
+        if arg.startswith("--window="):
+            window = arg.split("=", 1)[1]
+            i += 1
+            continue
+
+        if arg == "--tag":
+            if i + 1 >= n or not normalize_tags([argv[i + 1]]):
+                sys.stderr.write("tmux-notify: --tag requires a tag name\n")
+                return 2
+            raw_tags.append(argv[i + 1])
+            i += 2
+            continue
+
+        if arg.startswith("--tag="):
+            tag_val = arg.split("=", 1)[1]
+            if not normalize_tags([tag_val]):
+                sys.stderr.write("tmux-notify: --tag requires a tag name\n")
+                return 2
+            raw_tags.append(tag_val)
+            i += 1
+            continue
+
         positional.extend(argv[i:])
         break
 
@@ -159,6 +201,12 @@ def _parse_args(argv: Sequence[str]) -> _ParsedArgs | int:
     if inline and mode != "history":
         sys.stderr.write("tmux-notify: --inline requires --history\n")
         return 2
+    if window is not None and mode != "follow":
+        sys.stderr.write("tmux-notify: --window requires --follow\n")
+        return 2
+    if raw_tags and mode is not None:
+        sys.stderr.write("tmux-notify: --tag cannot be combined with control flags\n")
+        return 2
 
     return _ParsedArgs(
         mode=mode,
@@ -167,6 +215,8 @@ def _parse_args(argv: Sequence[str]) -> _ParsedArgs | int:
         help_requested=help_requested,
         select_pane=select_pane,
         session=session,
+        window=window,
+        tags=normalize_tags(raw_tags),
         positional=positional,
     )
 
@@ -174,8 +224,8 @@ def _parse_args(argv: Sequence[str]) -> _ParsedArgs | int:
 def _print_usage() -> None:
     sys.stdout.write(
         "Usage:\n"
-        "  tmux-notify [--select-pane PANE] [--session SESSION] [--] [title] <message...>\n"
-        "  tmux-notify [--toggle | --history [--inline] | --viewer [--popup-mode] | --follow]\n"
+        "  tmux-notify [--select-pane PANE] [--session SESSION] [--tag TAG]... [--] [title] <message...>\n"
+        "  tmux-notify [--toggle | --history [--inline] | --viewer [--popup-mode] | --follow [--window WIN] [--session SESSION]]\n"
         "  tmux-notify [--list-history | --preview ID [COLS] | --delete-ids ID... | --delete-archived | --sync-badge | --setup]\n"
     )
 
@@ -206,6 +256,12 @@ def _handle_preview(store: NotificationStore, positional: Sequence[str]) -> int:
     return 0
 
 
+def _sync_badges(store: NotificationStore, tmux_ctl: TmuxController) -> None:
+    unread_cnt, urgent_cnt = store.badge_counts()
+    tmux_ctl.sync_unread_badge(unread_cnt)
+    tmux_ctl.sync_urgent_badge(urgent_cnt)
+
+
 def _handle_delete_ids(
     store: NotificationStore,
     tmux_ctl: TmuxController,
@@ -223,7 +279,7 @@ def _handle_delete_ids(
                 return 2
     if ids:
         store.delete_ids(ids)
-    tmux_ctl.sync_unread_badge(store.unread_count())
+    _sync_badges(store, tmux_ctl)
     tmux_ctl.signal_live_viewers()
     return 0
 
@@ -248,7 +304,14 @@ def main(argv: list[str] | None = None) -> int:
     self_bin = _resolve_self_bin()
 
     if parsed.mode == "follow":
-        tmux_ctl.follow_active_window(self_bin)
+        if parsed.window is not None or parsed.session is not None:
+            tmux_ctl.follow_active_window(
+                self_bin,
+                target_window=parsed.window,
+                session=parsed.session,
+            )
+        else:
+            tmux_ctl.follow_active_window(self_bin)
         return 0
 
     store = NotificationStore(cfg.db_path, cfg.retention)
@@ -256,7 +319,9 @@ def main(argv: list[str] | None = None) -> int:
     if parsed.mode == "toggle":
         active = store.list_active()
         unread = sum(1 for item in active if not item.is_read)
+        urgent = sum(1 for item in active if not item.is_read and item.is_urgent)
         tmux_ctl.sync_unread_badge(unread)
+        tmux_ctl.sync_urgent_badge(urgent)
         tmux_ctl.toggle_viewer(self_bin, has_active=bool(active))
         return 0
 
@@ -298,12 +363,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if parsed.mode == "delete_archived":
         store.delete_archived()
-        tmux_ctl.sync_unread_badge(store.unread_count())
+        _sync_badges(store, tmux_ctl)
         tmux_ctl.signal_live_viewers()
         return 0
 
     if parsed.mode == "sync_badge":
-        tmux_ctl.sync_unread_badge(store.unread_count())
+        _sync_badges(store, tmux_ctl)
         return 0
 
     if not parsed.positional:
@@ -318,13 +383,60 @@ def main(argv: list[str] | None = None) -> int:
 
     source_pane = parsed.select_pane or None
     source_session = parsed.session or None
+
+    # Resolve tmux origin coordinates only when Stage 1 rules or Stage 2
+    # classification inspect them, keeping the default ingestion path zero-fork.
+    origin: PaneOrigin | None = None
+    pane_hint = (
+        source_pane
+        if source_pane is not None
+        else (None if source_session is not None else (os.environ.get("TMUX_PANE") or None))
+    )
+    classifier_may_run = cfg.classifier.enabled and "urgent" not in parsed.tags
+    needs_origin = (bool(cfg.rules) and rules_need_origin(cfg.rules)) or classifier_may_run
+    if needs_origin:
+        needs_session = (
+            rules_need_session(cfg.rules) or classifier_may_run
+        ) and source_session is None
+        needs_window = rules_need_window(cfg.rules) or classifier_may_run
+        needs_pane = (
+            rules_need_pane(cfg.rules) or classifier_may_run
+        ) and pane_hint is None
+        if needs_session or needs_window or needs_pane:
+            resolved = tmux_ctl.get_pane_origin(
+                pane_id=pane_hint,
+                session=source_session,
+            )
+            if isinstance(resolved, PaneOrigin):
+                origin = resolved
+
+    effective_session = source_session or (origin.session if origin is not None else None)
+    effective_pane = source_pane or (origin.pane_id if origin is not None else pane_hint)
+    ctx = NotificationContext(
+        title=title,
+        message=message,
+        source_pane=effective_pane,
+        source_session=effective_session,
+        source_window_id=origin.window_id if origin is not None else None,
+        source_window_name=origin.window_name if origin is not None else None,
+    )
+    decision = decide_ingestion(ctx, cfg, explicit_tags=parsed.tags)
+    merged_tags = normalize_tags([*parsed.tags, *decision.tags])
+
     store.insert(
         title,
         message,
         source_pane=source_pane,
-        source_session=source_session,
+        source_session=effective_session,
+        is_archived=decision.archived,
+        tags=merged_tags,
     )
-    tmux_ctl.sync_unread_badge(store.unread_count())
+    if decision.archived:
+        # Silently archived on arrival: leave unread/urgent badges untouched and
+        # avoid opening or signaling the floating viewer.
+        return 0
+
+    _sync_badges(store, tmux_ctl)
     tmux_ctl.open_or_signal_viewer(self_bin, session=source_session)
     return 0
 

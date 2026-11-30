@@ -244,3 +244,30 @@ def test_run_history_browser_handles_abort_no_pane_and_errors(tmp_path, monkeypa
 
     monkeypatch.setattr("tmux_notify.history.subprocess.run", raise_missing)
     assert run_history_browser(store, cfg, tmux_ctl, "tmux-notify") == 1
+
+
+def test_history_line_and_preview_highlight_urgent_and_tags():
+    urgent_notif = Notification(
+        11,
+        1700000000.0,
+        "Approval Gate",
+        "Need your decision",
+        "%4",
+        "work",
+        False,
+        False,
+        None,
+        None,
+        ("urgent", "ops"),
+    )
+    line = format_history_line(urgent_notif)
+    parts = line.split("\t")
+    assert len(parts) == 4
+    assert "[URGENT]" in _strip_ansi(parts[3])
+    assert "\x1b[1;97;41m[URGENT]\x1b[0m" in parts[3]
+
+    preview = render_preview(urgent_notif, width=60)
+    plain = _strip_ansi(preview)
+    assert "Tags:" in plain
+    assert "[URGENT]" in plain
+    assert "[ops]" in plain

@@ -400,10 +400,11 @@ test_window_follow_preserves_zoom_and_zero_fork_when_closed() {
     check("second Prefix + n hides viewer and clears @notify_open", True, bool(hidden))
     check("0 @notify_viewer panes remain", 0, len(viewer_panes()))
 
+    expected_guard = "if-shell -F \"#{&&:#{@notify_open},#{&&:#{!:#{m:_*,#{session_name}}},#{!=:#{@hidden},1}}}\""
     hook_out = tmux("show-hooks", "-g", "after-select-window").stdout
-    check("after-select-window hook guards run-shell with @notify_open", True, "if-shell -F \"#{@notify_open}\"" in hook_out and "run-shell" in hook_out)
+    check("after-select-window hook guards run-shell with @notify_open and hidden filter", True, expected_guard in hook_out and "run-shell" in hook_out)
     sess_hook_out = tmux("show-hooks", "-g", "client-session-changed").stdout
-    check("client-session-changed hook guards run-shell with @notify_open", True, "if-shell -F \"#{@notify_open}\"" in sess_hook_out and "run-shell" in sess_hook_out)
+    check("client-session-changed hook guards run-shell with @notify_open and hidden filter", True, expected_guard in sess_hook_out and "run-shell" in sess_hook_out)
 
     tmux("select-window", "-t", win1)
     drain(0.35)
@@ -474,11 +475,13 @@ test_prefix_n_toggle_and_enter_select_pane_and_history_pane() {
 test_status_daemon_badge_format_and_missing_venv_fallback() {
   local daemon_script="${REPO_ROOT}/scripts/tmux_status_daemon.sh"
   assert_true "tmux_status_daemon.sh passes bash -n" bash -n "${daemon_script}"
-  assert_true "tmux_status_daemon.sh NEW_STATUS embeds @notify_unread conditional" \
-    grep -Fq 'NEW_STATUS='\''#{?#{>:#{@notify_unread},0},' "${daemon_script}"
+  assert_true "tmux_status_daemon.sh NEW_STATUS embeds @notify_urgent and @notify_unread conditionals" \
+    grep -Fq 'NEW_STATUS='\''#{?#{>:#{@notify_urgent},0},' "${daemon_script}"
+  assert_true "tmux_status_daemon.sh NEW_STATUS retains @notify_unread fallback conditional" \
+    grep -Fq '#{?#{>:#{@notify_unread},0},' "${daemon_script}"
 
   # Verify tmux evaluates the exact badge snippet extracted from tmux_status_daemon.sh
-  local dir sock badge_fmt out0 out3
+  local dir sock badge_fmt out0 out3 out_urg_mix out_urg_only
   dir="$(mktemp -d "${TEST_ROOT}/badge_XXXXXX")"
   sock="${dir}/badge.sock"
   ACTIVE_SOCKS+=("${sock}")
@@ -492,11 +495,27 @@ print(m.group(1) if m else "")
   assert_true "extracted non-empty badge format from tmux_status_daemon.sh" \
     test -n "${badge_fmt}"
   out0="$("${TMUX_BIN}" -S "${sock}" display-message -p "${badge_fmt}")"
-  assert_eq "" "${out0}" "status badge expands to empty string when @notify_unread unset/0"
+  assert_eq "" "${out0}" "status badge expands to empty string when @notify_unread and @notify_urgent unset/0"
   "${TMUX_BIN}" -S "${sock}" set-option -g @notify_unread 3
   out3="$("${TMUX_BIN}" -S "${sock}" display-message -p "${badge_fmt}")"
-  assert_true "status badge renders 🔔 3 when @notify_unread == 3" \
+  assert_true "status badge renders 🔔 3 when @notify_unread == 3 and @notify_urgent == 0" \
     grep -Fq "🔔 3" <<< "${out3}"
+  assert_true "status badge uses yellow style when @notify_urgent == 0" \
+    grep -Fq "bg=yellow" <<< "${out3}"
+  "${TMUX_BIN}" -S "${sock}" set-option -g @notify_urgent 1
+  out_urg_mix="$("${TMUX_BIN}" -S "${sock}" display-message -p "${badge_fmt}")"
+  assert_true "status badge renders 🚨 1 when @notify_urgent == 1 and @notify_unread == 3" \
+    grep -Fq "🚨 1" <<< "${out_urg_mix}"
+  assert_true "status badge also shows 🔔 3 when unread > urgent" \
+    grep -Fq "🔔 3" <<< "${out_urg_mix}"
+  assert_true "status badge switches to red style when @notify_urgent > 0" \
+    grep -Fq "bg=red" <<< "${out_urg_mix}"
+  "${TMUX_BIN}" -S "${sock}" set-option -g @notify_unread 1
+  out_urg_only="$("${TMUX_BIN}" -S "${sock}" display-message -p "${badge_fmt}")"
+  assert_true "status badge renders 🚨 1 when @notify_urgent == @notify_unread == 1" \
+    grep -Fq "🚨 1" <<< "${out_urg_only}"
+  assert_eq "${out_urg_only}" "${out_urg_only//🔔/}" \
+    "status badge omits redundant 🔔 count when all unread are urgent"
   "${TMUX_BIN}" -S "${sock}" kill-server 2>/dev/null || true
 
   # Missing-venv fallback delegates to legacy script with setup hint on stderr
@@ -891,6 +910,393 @@ EOF
     grep -Fq "set-option -g @notify_unread 1" "${tmux_log}"
 }
 
+test_hidden_and_sidebar_sessions_are_ignored() {
+  run_pty_scenario "hidden_sessions" '
+    win1 = tmux("display-message", "-t", "v2test", "-p", "#{window_id}").stdout.strip()
+    res, _ = notify("HiddenCheck", "Docked on v2test")
+    check("initial notify exits 0", 0, res.returncode)
+    vp1 = wait_until(lambda: viewer_panes(win1) if active_viewer_pid_count() >= 1 else [])
+    check("viewer opened on v2test win1", 1, len(vp1))
+
+    # Create hidden sessions (^_ prefix and @hidden=1) plus a second normal session
+    sidebar_sess = "_jetski_sidebar_host_99_1_1"
+    tmux("new-session", "-d", "-s", sidebar_sess)
+    sidebar_w1 = tmux("display-message", "-t", f"={sidebar_sess}:", "-p", "#{window_id}").stdout.strip()
+    sidebar_w2 = tmux("new-window", "-d", "-P", "-F", "#{window_id}", "-t", f"={sidebar_sess}:").stdout.strip()
+
+    tmux("new-session", "-d", "-s", "_scratch")
+    tmux("set-option", "-t", "=_scratch:", "@hidden", "1")
+    scratch_w = tmux("display-message", "-t", "=_scratch:", "-p", "#{window_id}").stdout.strip()
+
+    tmux("new-session", "-d", "-s", "hidden_utility")
+    tmux("set-option", "-t", "=hidden_utility:", "@hidden", "1")
+    hidden_w = tmux("display-message", "-t", "=hidden_utility:", "-p", "#{window_id}").stdout.strip()
+
+    tmux("new-session", "-d", "-s", "work2")
+    work2_w = tmux("display-message", "-t", "=work2:", "-p", "#{window_id}").stdout.strip()
+
+    # Switching to _jetski_sidebar_* and selecting windows inside it must NOT pull viewer
+    tmux("switch-client", "-t", f"={sidebar_sess}:")
+    drain(0.25)
+    check("viewer did not follow into _jetski_sidebar_*", 0, len(viewer_panes(sidebar_w1)))
+    check("viewer stays docked on win1 after switching to sidebar", 1, len(viewer_panes(win1)))
+    tmux("select-window", "-t", sidebar_w2)
+    drain(0.25)
+    check("viewer did not follow select-window inside _jetski_sidebar_*", 0, len(viewer_panes(sidebar_w2)))
+    check("viewer stays docked on win1 after sidebar window switch", 1, len(viewer_panes(win1)))
+
+    # Switching to _scratch must NOT pull viewer
+    tmux("switch-client", "-t", "=_scratch:")
+    drain(0.25)
+    check("viewer did not follow into _scratch", 0, len(viewer_panes(scratch_w)))
+    check("viewer stays docked on win1 after switching to _scratch", 1, len(viewer_panes(win1)))
+
+    # Switching to @hidden=1 (non-underscore) must NOT pull viewer, even if --follow runs directly
+    tmux("switch-client", "-t", "=hidden_utility:")
+    drain(0.25)
+    check("viewer did not follow into @hidden=1 session", 0, len(viewer_panes(hidden_w)))
+    fres, _ = notify("--follow")
+    check("explicit --follow on @hidden=1 exits 0", 0, fres.returncode)
+    drain(0.2)
+    check("explicit --follow leaves viewer out of @hidden=1 session", 0, len(viewer_panes(hidden_w)))
+    check("explicit --follow keeps viewer docked on win1", 1, len(viewer_panes(win1)))
+
+    # Switching to normal session work2 MUST follow properly
+    tmux("switch-client", "-t", "=work2:")
+    vp_work2 = wait_until(lambda: viewer_panes(work2_w) if not viewer_panes(win1) else [])
+    check("viewer followed onto normal session work2", 1, len(vp_work2))
+    check("win1 has 0 viewer panes after follow to work2", 0, len(viewer_panes(win1)))
+
+    # Hide viewer, then attach a narrower sidebar client with newer activity and verify
+    # an incoming notification targets work2 (not sidebar) with work2 dimensions.
+    send_keys(b"\x01n")
+    wait_until(lambda: any(p["pane_active"] == "1" for p in viewer_panes(work2_w)))
+    send_keys(b"\x01n")
+    wait_until(lambda: get_opt("@notify_open") == "0" and len(viewer_panes()) == 0)
+
+    sb_master, sb_slave = pty.openpty()
+    fcntl.ioctl(sb_slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 42, 0, 0))
+    sb_client = subprocess.Popen(
+        [TMUX_BIN, "-S", SOCK, "attach-session", "-t", f"={sidebar_sess}:"],
+        stdin=sb_slave,
+        stdout=sb_slave,
+        stderr=sb_slave,
+        env=base_env,
+        close_fds=True,
+    )
+    os.close(sb_slave)
+    try:
+        wait_until(lambda: len(tmux("list-clients").stdout.splitlines()) >= 2)
+        time.sleep(1.1)
+        # Bump sidebar client activity strictly above work2 client activity
+        os.write(sb_master, b"\r")
+        time.sleep(0.15)
+        while select.select([sb_master], [], [], 0.02)[0]:
+            try:
+                os.read(sb_master, 65536)
+            except OSError:
+                break
+
+        res2, _ = notify("IncomingWork", "Must land on work2")
+        check("incoming notify with active sidebar exits 0", 0, res2.returncode)
+        vp_new = wait_until(lambda: viewer_panes(work2_w) if active_viewer_pid_count() >= 1 else [])
+        check("incoming notification spawned on normal work2 client", 1, len(vp_new))
+        check("incoming notification did NOT spawn in sidebar", 0, len(viewer_panes(sidebar_w1)) + len(viewer_panes(sidebar_w2)))
+        if vp_new:
+            pane_w = int(tmux("display-message", "-t", vp_new[0]["pane_id"], "-p", "#{pane_width}").stdout.strip())
+            # Outer width 56 -> inner width 54 (sidebar is only 42 cols wide)
+            check("viewer width uses work2 client width (>42), not narrow sidebar", True, pane_w > 42)
+
+        # Verify jump_to_pane switches the work client, NEVER the more-recent sidebar client,
+        # and detached visible session sizing does NOT leak narrow 42-col sidebar dimensions.
+        tmux("new-session", "-d", "-s", "detached_target", "-x", "110", "-y", "35")
+        det_pane = tmux("display-message", "-t", "=detached_target:", "-p", "#{pane_id}").stdout.strip()
+        jump_check = subprocess.run(
+            [
+                os.path.join(REAL_VENV, "bin", "python"),
+                "-c",
+                (
+                    "import os, sys; sys.path.insert(0, os.path.expanduser(sys.argv[1])); "
+                    "from tmux_notify.config import load_config; "
+                    "from tmux_notify.tmux_ctl import TmuxController; "
+                    "ctl = TmuxController(load_config(), tmux_bin=sys.argv[2]); "
+                    "sz = ctl.get_client_size(session=\"detached_target\"); "
+                    "ok = ctl.jump_to_pane(sys.argv[3]); "
+                    "print(f\"{sz[0]}x{sz[1]} {ok}\")"
+                ),
+                os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(NOTIFY_BIN))), "lib"),
+                TMUX_BIN,
+                det_pane,
+            ],
+            capture_output=True,
+            text=True,
+            env=notify_env,
+        )
+        check("detached_target size != 42x40 sidebar and jump_to_pane succeeds", "110x35 True", jump_check.stdout.strip())
+        clients_after_jump = dict(
+            ln.split("\t")
+            for ln in tmux("list-clients", "-F", "#{client_name}\t#{session_name}").stdout.splitlines()
+            if "\t" in ln
+        )
+        check("jump_to_pane leaves sidebar client on _jetski_sidebar_*", True, sidebar_sess in clients_after_jump.values())
+        check("jump_to_pane switched work client onto detached_target", True, "detached_target" in clients_after_jump.values())
+
+        # Two normal work clients + custom prefix tmp- in config.toml:
+        # switching active work client onto tmp-shell via real hook must keep viewer docked,
+        # NOT yank it onto the other idle work client.
+        with open(CFG_PATH, "w", encoding="utf-8") as cfh:
+            cfh.write("[behavior]\nignore_session_prefixes = [\"_\", \"tmp-\"]\n")
+        tmux("new-session", "-d", "-s", "tmp-shell")
+        tmp_w = tmux("display-message", "-t", "=tmp-shell:", "-p", "#{window_id}").stdout.strip()
+        tmux("new-session", "-d", "-s", "idle_work")
+        idle_w = tmux("display-message", "-t", "=idle_work:", "-p", "#{window_id}").stdout.strip()
+        # Attach a second idle work client on idle_work first, then dock viewer
+        # on work2 (c1) so idle_work is genuinely idle before c1 switches to tmp-shell.
+        c1_name = next(cn for cn, sn in clients_after_jump.items() if sn == "detached_target")
+        w2_master, w2_slave = pty.openpty()
+        fcntl.ioctl(w2_slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+        w2_client = subprocess.Popen(
+            [TMUX_BIN, "-S", SOCK, "attach-session", "-t", "=idle_work:"],
+            stdin=w2_slave,
+            stdout=w2_slave,
+            stderr=w2_slave,
+            env=base_env,
+            close_fds=True,
+        )
+        os.close(w2_slave)
+        try:
+            wait_until(lambda: len(tmux("list-clients").stdout.splitlines()) >= 3)
+            # Wait for the idle_work attach hook to settle before docking on work2.
+            wait_until(lambda: viewer_panes(idle_w))
+            tmux("switch-client", "-c", c1_name, "-t", "=work2:")
+            vp_w2 = wait_until(lambda: viewer_panes(work2_w) if not viewer_panes(idle_w) else [])
+            check("viewer redocked on work2 before custom-prefix test", 1, len(vp_w2))
+            tmux("switch-client", "-c", c1_name, "-t", "=tmp-shell:")
+            drain(0.5)
+            check("custom-prefix tmp-shell does not pull viewer", 0, len(viewer_panes(tmp_w)))
+            check("custom-prefix switch does not yank viewer to idle_work", 0, len(viewer_panes(idle_w)))
+            check("viewer remains docked on work2 after custom-prefix switch", 1, len(viewer_panes(work2_w)))
+        finally:
+            try:
+                w2_client.terminate()
+                w2_client.wait(timeout=2)
+            except Exception:
+                w2_client.kill()
+            try:
+                os.close(w2_master)
+            except OSError:
+                pass
+    finally:
+        try:
+            sb_client.terminate()
+            sb_client.wait(timeout=2)
+        except Exception:
+            sb_client.kill()
+        try:
+            os.close(sb_master)
+        except OSError:
+            pass
+'
+
+  # Verify Layer 1 zero-fork hook guard directly with a stubbed ~/bin/tmux-notify
+  local dir fake_home sock hook_log py_rc=0 py_out=""
+  dir="$(mktemp -d "${TEST_ROOT}/hook_zero_fork_XXXXXX")"
+  fake_home="${dir}/home"
+  sock="${dir}/hook.sock"
+  hook_log="${dir}/follow_calls.log"
+  ACTIVE_SOCKS+=("${sock}")
+  mkdir -p "${fake_home}/bin"
+  cat > "${fake_home}/bin/tmux-notify" <<'STUBEOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${HOOK_CALL_LOG}"
+STUBEOF
+  chmod +x "${fake_home}/bin/tmux-notify"
+  : > "${hook_log}"
+
+  py_out="$(python3 - "${TMUX_BIN}" "${TMUX_CONF}" "${fake_home}" "${sock}" "${hook_log}" <<'PYEOF'
+import fcntl
+import os
+import pty
+import select
+import struct
+import subprocess
+import sys
+import termios
+import time
+
+tmux_bin, tmux_conf, fake_home, sock, hook_log = sys.argv[1:6]
+env = os.environ.copy()
+env.pop("TMUX", None)
+env.pop("TMUX_PANE", None)
+env["HOME"] = fake_home
+env["TERM"] = "xterm-256color"
+env["HOOK_CALL_LOG"] = hook_log
+
+def tmux(*args):
+    return subprocess.run([tmux_bin, "-S", sock, *args], capture_output=True, text=True, env=env)
+
+def call_count():
+    with open(hook_log, encoding="utf-8") as fh:
+        return len([ln for ln in fh.read().splitlines() if ln.strip()])
+
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+client = subprocess.Popen(
+    [tmux_bin, "-S", sock, "-f", tmux_conf, "new-session", "-s", "main"],
+    stdin=slave,
+    stdout=slave,
+    stderr=slave,
+    env=env,
+    close_fds=True,
+)
+os.close(slave)
+
+try:
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and not tmux("list-clients", "-F", "#{client_tty}").stdout.strip():
+        time.sleep(0.05)
+
+    tmux("set-environment", "-g", "HOOK_CALL_LOG", hook_log)
+    tmux("set-option", "-g", "@notify_open", "1")
+    tmux("new-session", "-d", "-s", "_jetski_sidebar_h_1_1_1")
+    sb_w2 = tmux("new-window", "-d", "-P", "-F", "#{window_id}", "-t", "=_jetski_sidebar_h_1_1_1:").stdout.strip()
+    tmux("new-session", "-d", "-s", "_scratch")
+    tmux("new-session", "-d", "-s", "hidden_opt")
+    tmux("set-option", "-t", "=hidden_opt:", "@hidden", "1")
+    ho_w2 = tmux("new-window", "-d", "-P", "-F", "#{window_id}", "-t", "=hidden_opt:").stdout.strip()
+    tmux("new-session", "-d", "-s", "normal2")
+    n2_w2 = tmux("new-window", "-d", "-P", "-F", "#{window_id}", "-t", "=normal2:").stdout.strip()
+
+    # Hidden transitions must trigger ZERO subprocess forks
+    tmux("switch-client", "-t", "=_jetski_sidebar_h_1_1_1:")
+    tmux("select-window", "-t", sb_w2)
+    tmux("switch-client", "-t", "=_scratch:")
+    tmux("switch-client", "-t", "=hidden_opt:")
+    tmux("select-window", "-t", ho_w2)
+    time.sleep(0.35)
+    hidden_calls = call_count()
+
+    # Normal transitions must trigger forks
+    tmux("switch-client", "-t", "=normal2:")
+    tmux("select-window", "-t", n2_w2)
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and call_count() < 2:
+        time.sleep(0.05)
+    normal_calls = call_count()
+    print(f"{hidden_calls} {normal_calls}")
+finally:
+    tmux("kill-server")
+    try:
+        client.terminate()
+        client.wait(timeout=2)
+    except Exception:
+        client.kill()
+    try:
+        os.close(master)
+    except OSError:
+        pass
+PYEOF
+)" || py_rc=$?
+  assert_eq "0" "${py_rc}" "hook zero-fork PTY driver exited 0"
+  local h_calls n_calls
+  read -r h_calls n_calls <<< "${py_out}"
+  assert_eq "0" "${h_calls}" "Layer 1 hook produces 0 forks across _jetski_sidebar_*, _scratch, and @hidden=1"
+  assert_true "Layer 1 hook fires for normal session/window switches (got ${n_calls})" \
+    test "${n_calls:-0}" -ge 2
+}
+
+test_smart_filtering_auto_archive_and_urgent_highlight() {
+  run_pty_scenario "smart_filtering" '
+    with open(CFG_PATH, "w", encoding="utf-8") as cfh:
+        cfh.write(
+            "[[rules]]\n"
+            "name = \"gtd-inbox-pulse\"\n"
+            "prefix = \"gtd-inbox\"\n"
+            "action = \"archive\"\n"
+            "\n"
+            "[[rules]]\n"
+            "name = \"gtd-session-window\"\n"
+            "session = \"gtd\"\n"
+            "window = \"inbox\"\n"
+            "action = \"archive\"\n"
+            "\n"
+            "[[rules]]\n"
+            "name = \"needs-input\"\n"
+            "regex = \"approval required|needs your input\"\n"
+            "tag = \"urgent\"\n"
+        )
+
+    # Create a real gtd session with an inbox window to verify live tmux origin resolution.
+    tmux("new-session", "-d", "-s", "gtd", "-n", "inbox")
+    gtd_pane = tmux("display-message", "-t", "=gtd:", "-p", "#{pane_id}").stdout.strip()
+
+    # 1. Simulated gtd-inbox pulse -> auto-archived, unread/urgent unchanged, 0 viewers opened.
+    res_gtd, elapsed_gtd = notify("gtd-inbox: synced", "Processed 3 inbox items")
+    check("gtd-inbox pulse exits 0", 0, res_gtd.returncode)
+    check("gtd-inbox pulse fast <1s (Stage 1 0 LLM cost)", True, elapsed_gtd < 1.0)
+    drain(0.25)
+    check("gtd-inbox pulse opens 0 viewer panes", 0, len(viewer_panes()))
+    check("@notify_unread remains empty/0 after gtd-inbox pulse", True, get_opt("@notify_unread") in ("", "0"))
+    check("@notify_urgent remains empty/0 after gtd-inbox pulse", True, get_opt("@notify_urgent") in ("", "0"))
+
+    # 1b. Real tmux session+window origin rule -> auto-archived silently via --select-pane.
+    res_origin, _ = notify("--select-pane", gtd_pane, "--", "Background Post-Process", "Done")
+    check("session+window origin rule exits 0", 0, res_origin.returncode)
+    drain(0.2)
+    check("session+window origin rule opens 0 viewer panes", 0, len(viewer_panes()))
+    check("@notify_unread still empty/0 after origin-archived pulse", True, get_opt("@notify_unread") in ("", "0"))
+
+    conn = sqlite3.connect(DB_PATH)
+    gtd_row = conn.execute(
+        "SELECT title, is_archived FROM notifications WHERE title LIKE \"gtd-inbox%\""
+    ).fetchone()
+    origin_row = conn.execute(
+        "SELECT title, is_archived, source_session FROM notifications WHERE title = \"Background Post-Process\""
+    ).fetchone()
+    conn.close()
+    check("gtd-inbox persisted directly as is_archived=1", ("gtd-inbox: synced", 1), gtd_row)
+    check("session+window origin pulse persisted as is_archived=1 with session gtd", ("Background Post-Process", 1, "gtd"), origin_row)
+
+    hist_res, _ = notify("--list-history")
+    check("gtd-inbox remains searchable in --list-history", True, "gtd-inbox: synced" in hist_res.stdout and "ARCH" in hist_res.stdout)
+
+    # 2. Normal completion notice opens viewer with @notify_unread=1, @notify_urgent=0.
+    res_norm, _ = notify("Build Done", "All unit tests passed")
+    check("normal notify exits 0", 0, res_norm.returncode)
+    vp = wait_until(lambda: viewer_panes() if active_viewer_pid_count() >= 1 else [])
+    check("normal notify opens 1 viewer pane", 1, len(vp))
+    check("@notify_unread == 1 after normal notify", "1", get_opt("@notify_unread"))
+    check("@notify_urgent == 0 after normal notify", "0", get_opt("@notify_urgent"))
+
+    # 3. Simulated blocking-input alert -> tagged urgent, @notify_urgent=1, promoted with [URGENT].
+    res_urg, _ = notify("Agent Blocked", "Needs your input before running deploy")
+    check("urgent notify exits 0", 0, res_urg.returncode)
+    urg_synced = wait_until(lambda: get_opt("@notify_urgent") == "1" and get_opt("@notify_unread") == "2")
+    check("@notify_urgent==1 and @notify_unread==2 after blocking alert", True, bool(urg_synced))
+
+    if vp:
+        rendered_urgent = wait_until(
+            lambda: (
+                "[URGENT]" in tmux("capture-pane", "-p", "-t", vp[0]["pane_id"]).stdout
+                and "Agent Blocked" in tmux("capture-pane", "-p", "-t", vp[0]["pane_id"]).stdout
+            ),
+            timeout=5.0,
+        )
+        check("live viewer renders [URGENT] badge and Agent Blocked at top", True, bool(rendered_urgent))
+
+    # 4. Focus viewer and archive all -> both @notify_unread and @notify_urgent reset to 0.
+    send_keys(b"\x01n")
+    wait_until(lambda: any(p["pane_active"] == "1" for p in viewer_panes()))
+    send_keys(b"\x1bE")
+    cleared = wait_until(
+        lambda: len(viewer_panes()) == 0
+        and get_opt("@notify_unread") == "0"
+        and get_opt("@notify_urgent") == "0"
+    )
+    check("archive-all resets both @notify_unread and @notify_urgent to 0", True, bool(cleared))
+'
+}
+
 main() {
   if ! command -v python3 >/dev/null 2>&1 || ! command -v "${TMUX_BIN}" >/dev/null 2>&1; then
     echo "FAIL: tmux and python3 are required" >&2
@@ -900,6 +1306,8 @@ main() {
     test_unfocused_floating_pane_above_zoom_and_single_pane_reuse
     test_window_follow_preserves_zoom_and_zero_fork_when_closed
     test_prefix_n_toggle_and_enter_select_pane_and_history_pane
+    test_hidden_and_sidebar_sessions_are_ignored
+    test_smart_filtering_auto_archive_and_urgent_highlight
   else
     echo "SKIP: floating-pane scenarios need tmux 3.8+ ($("${TMUX_BIN}" -V)); running the <3.8 popup scenario instead" >&2
     test_pre38_popup_viewer_reuse_and_prefix_n

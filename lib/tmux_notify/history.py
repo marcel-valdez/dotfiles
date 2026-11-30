@@ -95,6 +95,8 @@ def format_history_line(n: Notification) -> str:
     title = _single_line(n.title) or "NOTIFICATION"
     body = _single_line(n.message)
     summary = f"{title} — {body}" if body else title
+    if n.is_urgent:
+        summary = f"\x1b[1;97;41m[URGENT]\x1b[0m {summary}"
     return f"{n.id}\t{ts_str}\t{badge}\t{summary}"
 
 
@@ -128,6 +130,17 @@ def render_preview(n: Notification, width: int = 80) -> str:
         )
     )
     console.print(Text.assemble(("Time:   ", "dim"), (_format_timestamp(n.created_at), "")))
+
+    if n.tags:
+        tag_parts: list[str | tuple[str, str]] = [("Tags:   ", "dim")]
+        for idx, tag in enumerate(n.tags):
+            if idx > 0:
+                tag_parts.append((" ", ""))
+            if tag == "urgent":
+                tag_parts.append(("[URGENT]", "bold white on red"))
+            else:
+                tag_parts.append((f"[{tag}]", "magenta"))
+        console.print(Text.assemble(*tag_parts))
 
     clean_session = _single_line(n.source_session) if n.source_session else ""
     clean_pane = _single_line(n.source_pane) if n.source_pane else ""

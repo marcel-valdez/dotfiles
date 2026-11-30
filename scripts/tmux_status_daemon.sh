@@ -233,7 +233,7 @@ while true; do
   fi
 
   # 7. PUSH the constructed string directly into tmux status
-  NEW_STATUS='#{?#{>:#{@notify_unread},0},#[nobold#,fg=yellow#,bg=default]#[fg=black#,bg=yellow#,bold] 🔔 #{@notify_unread} #[default#,bg=yellow],}'"#[default,reverse]📡 ${ping_val} ms#[default]${mem_cpu}#[default]#[reverse,bold] ${server_alias} #[default,bold] ${pac_date} #[reverse,bold] ${time_val}"
+  NEW_STATUS='#{?#{>:#{@notify_urgent},0},#[nobold#,fg=red#,bg=default]#[fg=white#,bg=red#,bold] 🚨 #{@notify_urgent}#{?#{>:#{@notify_unread},#{@notify_urgent}}, 🔔 #{@notify_unread},} #[default#,bg=red],#{?#{>:#{@notify_unread},0},#[nobold#,fg=yellow#,bg=default]#[fg=black#,bg=yellow#,bold] 🔔 #{@notify_unread} #[default#,bg=yellow],}}'"#[default,reverse]📡 ${ping_val} ms#[default]${mem_cpu}#[default]#[reverse,bold] ${server_alias} #[default,bold] ${pac_date} #[reverse,bold] ${time_val}"
   if "${TMUX_CMD[@]}" set -g status-right "${NEW_STATUS}" 2>/dev/null; then
     CONSECUTIVE_FAILURES=0
   else

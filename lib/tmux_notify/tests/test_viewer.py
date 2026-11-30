@@ -50,6 +50,7 @@ class StubTmuxController:
     tracked_pane_id: str | None = None
     viewer_open: bool | None = None
     badge_calls: list[int] = field(default_factory=list)
+    urgent_badge_calls: list[int] = field(default_factory=list)
     resize_calls: list[tuple[str, bool, tuple[int, int, int, int] | None]] = field(
         default_factory=list
     )
@@ -62,6 +63,9 @@ class StubTmuxController:
 
     def sync_unread_badge(self, count: int) -> None:
         self.badge_calls.append(count)
+
+    def sync_urgent_badge(self, count: int) -> None:
+        self.urgent_badge_calls.append(count)
 
     def resize_viewer_pane(
         self,
@@ -893,3 +897,72 @@ async def test_single_entry_shift_and_alias_config_overrides_match_equivalents(
         await pilot2.press("alt+shift+e")
         assert store2.list_active() == []
         assert app2.is_running is False
+
+
+@pytest.mark.asyncio
+async def test_urgent_notifications_sort_first_render_badge_and_sync_urgent_count(
+    tmp_path: Path,
+) -> None:
+    cfg = _make_cfg(tmp_path)
+    store = _make_store(cfg)
+    tmux = StubTmuxController(cfg)
+    base = time.time()
+
+    # Older urgent notification + newer normal "done" notification.
+    n_urgent = store.insert(
+        "Approval Needed",
+        "Proceed with migration?",
+        tags=("urgent",),
+        now=base - 200.0,
+    )
+    n_normal = store.insert(
+        "Build Done",
+        "All tests passed",
+        now=base - 100.0,
+    )
+
+    app = NotificationViewerApp(store, cfg, tmux, "/bin/tmux-notify")
+    async with app.run_test(size=(80, 12)) as pilot:
+        # Urgent item is prioritized at index 0 ahead of newer normal notification.
+        assert app.current_id == n_urgent.id
+        hdr = _header_text(app)
+        assert "[URGENT]" in hdr
+        assert "Approval Needed" in hdr
+        assert "2 unread (1 urgent)" in hdr
+        assert app.query_one("#header").has_class("urgent") is True
+        assert tmux.badge_calls[-1] == 2
+        assert tmux.urgent_badge_calls[-1] == 1
+
+        # Rotating past the urgent item marks it read, drops @notify_urgent to 0,
+        # moves to the normal item, and clears the .urgent header highlight.
+        await pilot.press("ctrl+n")
+        assert app.current_id == n_normal.id
+        hdr_norm = _header_text(app)
+        assert "[URGENT]" not in hdr_norm
+        assert "Build Done" in hdr_norm
+        assert app.query_one("#header").has_class("urgent") is False
+        assert tmux.badge_calls[-1] == 1
+        assert tmux.urgent_badge_calls[-1] == 0
+
+        # Arrival of a new urgent notification immediately jumps to top & highlights.
+        n_urgent2 = store.insert(
+            "Permission Gate",
+            "Approve unsandboxed command?",
+            tags=("urgent",),
+            now=base - 50.0,
+        )
+        app.reload_from_store()
+        await pilot.pause()
+        assert app.current_id == n_urgent2.id
+        assert "[URGENT]" in _header_text(app)
+        assert app.query_one("#header").has_class("urgent") is True
+        assert tmux.urgent_badge_calls[-1] == 1
+
+        # Arrival of a passive normal notification does NOT displace an unread urgent item.
+        store.insert("Routine Done", "Completed cleanly", now=base - 10.0)
+        app.reload_from_store()
+        await pilot.pause()
+        assert app.current_id == n_urgent2.id
+        assert "[URGENT]" in _header_text(app)
+        assert tmux.badge_calls[-1] == 3
+        assert tmux.urgent_badge_calls[-1] == 1

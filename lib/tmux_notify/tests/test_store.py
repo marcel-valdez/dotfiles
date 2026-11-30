@@ -247,3 +247,100 @@ def test_concurrent_wal_write_storm_respects_max_entries(tmp_path: Path) -> None
     assert len(results) == 20
     all_rows = store.list_all()
     assert len(all_rows) == 15
+
+
+def test_backward_compatible_schema_migration_adds_tags_column(tmp_path: Path) -> None:
+    db_path = tmp_path / "legacy.db"
+    # Create a legacy pre-Task-07 database without the tags column.
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at REAL NOT NULL,
+                title TEXT NOT NULL,
+                message TEXT NOT NULL,
+                source_pane TEXT,
+                source_session TEXT,
+                is_read INTEGER NOT NULL DEFAULT 0,
+                is_archived INTEGER NOT NULL DEFAULT 0,
+                read_at REAL,
+                archived_at REAL
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO notifications (
+                created_at, title, message, source_pane, source_session
+            ) VALUES (1000.0, 'LegacyTitle', 'LegacyBody', '%1', 'main')
+            """
+        )
+        conn.commit()
+
+    store = NotificationStore(db_path, RetentionConfig(24, 90, 2000))
+    legacy_rows = store.list_active(now=1010.0)
+    assert len(legacy_rows) == 1
+    assert legacy_rows[0].title == "LegacyTitle"
+    assert legacy_rows[0].tags == ()
+    assert legacy_rows[0].is_urgent is False
+
+    # Re-opening migrated DB is idempotent and supports tags cleanly.
+    store2 = NotificationStore(db_path, RetentionConfig(24, 90, 2000))
+    urgent_row = store2.insert(
+        "NeedInput", "Approve?", tags=("Urgent", "ops"), now=1020.0
+    )
+    assert urgent_row.tags == ("urgent", "ops")
+    assert urgent_row.is_urgent is True
+    assert store2.badge_counts(now=1030.0) == (2, 1)
+
+
+def test_insert_archived_directly_preserves_history_without_unread_increment(
+    tmp_path: Path,
+) -> None:
+    store = NotificationStore(tmp_path / "arch.db", RetentionConfig(24, 90, 2000))
+    n_arch = store.insert(
+        "gtd-inbox",
+        "Synced 3 tasks",
+        source_session="gtd",
+        now=1000.0,
+        is_archived=True,
+        tags=("gtd",),
+    )
+    assert n_arch.is_archived is True
+    assert n_arch.archived_at == 1000.0
+    assert n_arch.is_read is False
+    assert n_arch.tags == ("gtd",)
+    assert store.list_active(now=1005.0) == []
+    assert store.unread_count(now=1005.0) == 0
+    assert store.urgent_count(now=1005.0) == 0
+    assert [n.id for n in store.list_all(now=1005.0)] == [n_arch.id]
+
+
+def test_urgent_sort_priority_and_exact_urgent_badge_counts(tmp_path: Path) -> None:
+    store = NotificationStore(tmp_path / "urgent.db", RetentionConfig(24, 90, 2000))
+    # Older urgent unread, newer normal unread, nonurgent substring tag, read urgent, read normal.
+    u_urgent = store.insert("UrgentOlder", "Need input", tags=("urgent",), now=1000.0)
+    u_normal = store.insert("NormalNewer", "Done", tags=("nonurgent",), now=1010.0)
+    r_urgent = store.insert("ReadUrgent", "Approved", tags=("urgent",), now=1020.0)
+    r_normal = store.insert("ReadNormal", "Info", now=1030.0)
+    arch_urgent = store.insert(
+        "ArchivedUrgent", "Old alert", tags=("urgent",), now=1040.0, is_archived=True
+    )
+
+    store.mark_read(r_urgent.id, now=1035.0)
+    store.mark_read(r_normal.id, now=1036.0)
+
+    active = store.list_active(now=1050.0)
+    # Order: unread urgent -> unread normal -> read urgent -> read normal.
+    assert [n.id for n in active] == [u_urgent.id, u_normal.id, r_urgent.id, r_normal.id]
+    assert arch_urgent.id not in [n.id for n in active]
+
+    # Exact tag matching: 'nonurgent' and read/archived urgent rows must not inflate urgent_count.
+    assert store.badge_counts(now=1050.0) == (2, 1)
+    assert store.unread_count(now=1050.0) == 2
+    assert store.urgent_count(now=1050.0) == 1
+
+    # Marking the unread urgent item read drops urgent_count to 0 immediately.
+    store.mark_read(u_urgent.id, now=1055.0)
+    assert store.badge_counts(now=1060.0) == (1, 0)

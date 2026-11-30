@@ -270,15 +270,34 @@ def _format_header_text(
     total: int,
     unread_count: int,
     width: int,
+    urgent_count: int = 0,
 ) -> Text:
-    badge_str = f"● {unread_count} unread" if unread_count > 0 else "0 unread"
-    badge_style = "bold yellow" if unread_count > 0 else "dim"
+    if unread_count > 0:
+        if urgent_count > 0 and width >= 76:
+            badge_str = f"● {unread_count} unread ({urgent_count} urgent)"
+        else:
+            badge_str = f"● {unread_count} unread"
+        badge_style = "bold red" if urgent_count > 0 else "bold yellow"
+    else:
+        badge_str = "0 unread"
+        badge_style = "dim"
     pos_str = f"{index + 1}/{total}"
+    urgent_badge = "[URGENT]" if notif.is_urgent else ""
     ts_str = _format_timestamp(notif.created_at)
     pane_str = " [↵ pane]" if notif.source_pane else ""
 
-    # Fixed cells: badge + "  " + pos + "  " + "  " + ts + pane_str
-    fixed_cells = cell_len(badge_str) + 2 + cell_len(pos_str) + 2 + 2 + cell_len(ts_str) + cell_len(pane_str)
+    # Fixed cells: badge + "  " + pos + "  " + [urgent + " "] + "  " + ts + pane_str
+    urgent_cells = (cell_len(urgent_badge) + 1) if urgent_badge else 0
+    fixed_cells = (
+        cell_len(badge_str)
+        + 2
+        + cell_len(pos_str)
+        + 2
+        + urgent_cells
+        + 2
+        + cell_len(ts_str)
+        + cell_len(pane_str)
+    )
     title_budget = max(4, width - fixed_cells)
     title_str = _truncate_cells(notif.title, title_budget)
 
@@ -287,10 +306,17 @@ def _format_header_text(
         ("  ", ""),
         (pos_str, "bold cyan"),
         ("  ", ""),
-        (title_str, "bold"),
-        ("  ", ""),
-        (ts_str, "dim"),
     ]
+    if urgent_badge:
+        parts.append((urgent_badge, "bold white on red"))
+        parts.append((" ", ""))
+    parts.extend(
+        [
+            (title_str, "bold red" if notif.is_urgent else "bold"),
+            ("  ", ""),
+            (ts_str, "dim"),
+        ]
+    )
     if pane_str:
         parts.append((pane_str, "cyan"))
     return Text.assemble(*parts)
@@ -434,6 +460,9 @@ class NotificationViewerApp(App[None]):
         padding: 0;
         background: $boost;
         overflow: hidden;
+    }
+    #header.urgent {
+        background: $error 35%;
     }
     #body_scroll {
         height: 1fr;
@@ -641,7 +670,9 @@ class NotificationViewerApp(App[None]):
 
     def _sync_unread_badge(self) -> None:
         unread = sum(1 for item in self.queue if not item.is_read)
+        urgent = sum(1 for item in self.queue if not item.is_read and item.is_urgent)
         self.tmux_ctl.sync_unread_badge(unread)
+        self.tmux_ctl.sync_urgent_badge(urgent)
 
     def _load_ui_state(self) -> ViewerUIState | None:
         loader = getattr(self.tmux_ctl, "load_ui_state", None)
@@ -770,12 +801,16 @@ class NotificationViewerApp(App[None]):
         if notif is None or idx is None:
             return
         unread = sum(1 for item in self.queue if not item.is_read)
-        self.query_one("#header", Static).update(
+        urgent = sum(1 for item in self.queue if not item.is_read and item.is_urgent)
+        header_widget = self.query_one("#header", Static)
+        header_widget.set_class(notif.is_urgent, "urgent")
+        header_widget.update(
             _format_header_text(
                 notif,
                 index=idx,
                 total=len(self.queue),
                 unread_count=unread,
+                urgent_count=urgent,
                 width=max(1, width),
             )
         )

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Set
+from collections.abc import Iterable, Mapping, Set
 from dataclasses import dataclass
 import math
 import os
@@ -19,9 +19,14 @@ if TYPE_CHECKING:
 VALID_POSITIONS: frozenset[str] = frozenset(
     {"top-right", "top-left", "bottom-right", "bottom-left", "centre"}
 )
+VALID_RULE_ACTIONS: frozenset[str] = frozenset({"keep", "archive"})
+
+DEFAULT_CLASSIFIER_CLI_BIN = "/google/bin/releases/jetski-devs/tools/cli"
+DEFAULT_CLASSIFIER_MODEL = "gemini-3.5-flash-lite"
 
 _PERCENT_RE = re.compile(r"^([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*%$")
 _INT_RE = re.compile(r"^[+-]?\d+$")
+_TAG_SPLIT_RE = re.compile(r"[\s,]+")
 
 
 @dataclass(frozen=True, **DATACLASS_SLOTS)
@@ -33,6 +38,8 @@ class BehaviorConfig:
     auto_expand_window_on_page: bool = False
     auto_expand_below_width: int = 120
     show_status_badge: bool = True
+    ignore_hidden_sessions: bool = True
+    ignore_session_prefixes: tuple[str, ...] = ("_",)
 
 
 @dataclass(frozen=True, **DATACLASS_SLOTS)
@@ -77,6 +84,62 @@ class KeysConfig:
 
 
 @dataclass(frozen=True, **DATACLASS_SLOTS)
+class FilterRule:
+    """Deterministic Stage 1 ingestion rule loaded from ``[[rules]]`` TOML entries.
+
+    All configured matcher fields on a rule are combined with logical AND.
+    When a notification matches, the rule's ``action`` (``"archive"`` or
+    ``"keep"``) and ``tags`` (e.g. ``("urgent",)``) are applied immediately
+    without invoking the Stage 2 LLM classifier.
+
+    Usage Example:
+        >>> rule = FilterRule(name="gtd-pulse", prefix="gtd-inbox", action="archive")
+        >>> rule.action
+        'archive'
+    """
+
+    name: str = ""
+    prefix: str | None = None
+    title_prefix: str | None = None
+    message_prefix: str | None = None
+    regex: str | None = None
+    title_regex: str | None = None
+    message_regex: str | None = None
+    session: str | None = None
+    session_regex: str | None = None
+    window: str | None = None
+    window_regex: str | None = None
+    pane: str | None = None
+    pane_regex: str | None = None
+    case_sensitive: bool = False
+    action: str = "keep"
+    tags: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, **DATACLASS_SLOTS)
+class ClassifierConfig:
+    """Configuration for the optional Stage 2 Flash-Lite classifier.
+
+    Disabled by default (``enabled=False``) so standard ingestion has zero LLM
+    latency. When enabled, notifications not decisively matched by Stage 1
+    rules are classified with a strict bounded timeout and fail-soft fallback
+    to normal unread.
+
+    Usage Example:
+        >>> cfg = ClassifierConfig(enabled=True, timeout_secs=3.0)
+        >>> cfg.model
+        'gemini-3.5-flash-lite'
+    """
+
+    enabled: bool = False
+    cli_bin: str = DEFAULT_CLASSIFIER_CLI_BIN
+    model: str = DEFAULT_CLASSIFIER_MODEL
+    timeout_secs: float = 4.0
+    max_input_chars: int = 1200
+    auto_archive_enabled: bool = True
+
+
+@dataclass(frozen=True, **DATACLASS_SLOTS)
 class NotifyConfig:
     """Top-level resolved configuration and runtime paths."""
 
@@ -87,6 +150,33 @@ class NotifyConfig:
     db_path: Path
     runtime_dir: Path
     config_path: Path
+    rules: tuple[FilterRule, ...] = ()
+    classifier: ClassifierConfig = ClassifierConfig()
+
+
+def normalize_tags(raw_tags: Iterable[str]) -> tuple[str, ...]:
+    """Normalize, split, lowercase, and deduplicate notification tag tokens.
+
+    Args:
+        raw_tags: Iterable of tag strings (each may contain comma/whitespace
+            separated tokens such as ``"urgent,build"``).
+
+    Returns:
+        Deduplicated tuple of canonical lowercase tag strings preserving order.
+
+    Usage Example:
+        >>> normalize_tags(["Urgent", "build, urgent", "  "])
+        ('urgent', 'build')
+    """
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_tags:
+        for token in _TAG_SPLIT_RE.split(raw.strip()):
+            clean = token.strip().lower()
+            if clean and clean not in seen:
+                seen.add(clean)
+                normalized.append(clean)
+    return tuple(normalized)
 
 
 def _warn(message: str) -> None:
@@ -277,6 +367,243 @@ def _read_nonempty_str(section: Mapping[str, Any], key: str, default: str) -> st
     return default
 
 
+def _read_prefix_tuple(
+    section: Mapping[str, Any], key: str, default: tuple[str, ...]
+) -> tuple[str, ...]:
+    """Read a tuple of non-empty session prefixes; an empty list disables prefix matching."""
+    if key not in section:
+        return default
+    val = section[key]
+    if isinstance(val, str):
+        if val:
+            return (val,)
+        _warn(f"empty prefix string for '{key}'; using {default!r}")
+        return default
+    if isinstance(val, list) and all(isinstance(prefix, str) and prefix for prefix in val):
+        return tuple(val)
+    _warn(f"invalid session prefix list for '{key}' ({val!r}); using {default!r}")
+    return default
+
+
+_RULE_EXACT_MATCHER_KEYS: tuple[str, ...] = (
+    "prefix",
+    "title_prefix",
+    "message_prefix",
+    "session",
+    "window",
+    "pane",
+)
+_RULE_REGEX_MATCHER_KEYS: tuple[str, ...] = (
+    "regex",
+    "title_regex",
+    "message_regex",
+    "session_regex",
+    "window_regex",
+    "pane_regex",
+)
+_RULE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "name",
+        "case_sensitive",
+        "action",
+        "tag",
+        "tags",
+        *_RULE_EXACT_MATCHER_KEYS,
+        *_RULE_REGEX_MATCHER_KEYS,
+    }
+)
+
+
+def _read_rule_tags(entry: Mapping[str, Any], label: str) -> tuple[str, ...] | None:
+    """Parse ``tag`` and/or ``tags`` from a single ``[[rules]]`` table."""
+    raw_tokens: list[str] = []
+    if "tag" in entry:
+        tag_val = entry["tag"]
+        if not isinstance(tag_val, str) or not tag_val.strip():
+            _warn(f"rule {label}: invalid 'tag' ({tag_val!r}); skipping rule")
+            return None
+        raw_tokens.append(tag_val)
+    if "tags" in entry:
+        tags_val = entry["tags"]
+        if isinstance(tags_val, str):
+            if not tags_val.strip():
+                _warn(f"rule {label}: empty 'tags' string; skipping rule")
+                return None
+            raw_tokens.append(tags_val)
+        elif isinstance(tags_val, list) and all(
+            isinstance(item, str) and item.strip() for item in tags_val
+        ):
+            raw_tokens.extend(tags_val)
+        else:
+            _warn(f"rule {label}: invalid 'tags' ({tags_val!r}); skipping rule")
+            return None
+    if not raw_tokens:
+        return ()
+    normalized = normalize_tags(raw_tokens)
+    if not normalized:
+        _warn(f"rule {label}: 'tag'/'tags' contained no valid tokens; skipping rule")
+        return None
+    return normalized
+
+
+def _parse_rules(data: Mapping[str, Any]) -> tuple[FilterRule, ...]:
+    """Parse and validate Stage 1 declarative ``[[rules]]`` entries."""
+    if "rules" not in data:
+        return ()
+    raw_rules = data["rules"]
+    if not isinstance(raw_rules, list):
+        _warn("section [[rules]] must be an array of tables; using no rules")
+        return ()
+
+    parsed_rules: list[FilterRule] = []
+    for idx, entry in enumerate(raw_rules):
+        label = f"#{idx + 1}"
+        if not isinstance(entry, dict):
+            _warn(f"rule {label}: entry must be a table; skipping rule")
+            continue
+
+        name = ""
+        if "name" in entry:
+            raw_name = entry["name"]
+            if isinstance(raw_name, str):
+                name = raw_name.strip()
+                if name:
+                    label = f"'{name}'"
+            else:
+                _warn(f"rule {label}: invalid 'name' ({raw_name!r}); ignoring name")
+
+        unknown_keys = sorted(set(entry.keys()) - _RULE_ALLOWED_KEYS)
+        if unknown_keys:
+            _warn(
+                f"rule {label}: unknown key(s) {', '.join(repr(k) for k in unknown_keys)}; "
+                "skipping rule to avoid widening match scope"
+            )
+            continue
+
+        if "case_sensitive" in entry:
+            raw_cs = entry["case_sensitive"]
+            if not isinstance(raw_cs, bool):
+                _warn(
+                    f"rule {label}: invalid boolean for 'case_sensitive' ({raw_cs!r}); "
+                    "skipping rule"
+                )
+                continue
+            case_sensitive = raw_cs
+        else:
+            case_sensitive = False
+
+        # Reject the entire rule if any matcher is malformed so a broken rule
+        # can never widen its match scope unexpectedly.
+        matcher_values: dict[str, str | None] = {}
+        invalid_matcher = False
+        for key in (*_RULE_EXACT_MATCHER_KEYS, *_RULE_REGEX_MATCHER_KEYS):
+            if key not in entry:
+                matcher_values[key] = None
+                continue
+            val = entry[key]
+            if not isinstance(val, str) or not val:
+                _warn(
+                    f"rule {label}: matcher '{key}' must be a non-empty string "
+                    f"({val!r}); skipping rule"
+                )
+                invalid_matcher = True
+                break
+            if key in _RULE_REGEX_MATCHER_KEYS:
+                flags = 0 if case_sensitive else re.IGNORECASE
+                try:
+                    re.compile(val, flags)
+                except re.error as exc:
+                    _warn(
+                        f"rule {label}: invalid regex for '{key}' ({val!r}: {exc}); "
+                        "skipping rule"
+                    )
+                    invalid_matcher = True
+                    break
+            matcher_values[key] = val
+
+        if invalid_matcher:
+            continue
+
+        if not any(v is not None for v in matcher_values.values()):
+            _warn(f"rule {label}: must specify at least one matcher; skipping rule")
+            continue
+
+        has_explicit_action = "action" in entry
+        action = "keep"
+        if has_explicit_action:
+            raw_action = entry["action"]
+            if not isinstance(raw_action, str) or raw_action not in VALID_RULE_ACTIONS:
+                _warn(
+                    f"rule {label}: invalid 'action' ({raw_action!r}, expected one of "
+                    f"{sorted(VALID_RULE_ACTIONS)}); skipping rule"
+                )
+                continue
+            action = raw_action
+
+        tags = _read_rule_tags(entry, label)
+        if tags is None:
+            continue
+
+        if not has_explicit_action and not tags:
+            _warn(
+                f"rule {label}: must specify 'action' and/or 'tag'/'tags'; skipping rule"
+            )
+            continue
+
+        parsed_rules.append(
+            FilterRule(
+                name=name,
+                prefix=matcher_values["prefix"],
+                title_prefix=matcher_values["title_prefix"],
+                message_prefix=matcher_values["message_prefix"],
+                regex=matcher_values["regex"],
+                title_regex=matcher_values["title_regex"],
+                message_regex=matcher_values["message_regex"],
+                session=matcher_values["session"],
+                session_regex=matcher_values["session_regex"],
+                window=matcher_values["window"],
+                window_regex=matcher_values["window_regex"],
+                pane=matcher_values["pane"],
+                pane_regex=matcher_values["pane_regex"],
+                case_sensitive=case_sensitive,
+                action=action,
+                tags=tags,
+            )
+        )
+    return tuple(parsed_rules)
+
+
+def _parse_classifier(data: Mapping[str, Any], env: Mapping[str, str]) -> ClassifierConfig:
+    """Parse and validate Stage 2 ``[classifier]`` TOML settings."""
+    cls_sec = _get_section(data, "classifier")
+    cls_def = ClassifierConfig()
+    raw_cli_bin = _read_nonempty_str(cls_sec, "cli_bin", cls_def.cli_bin)
+    resolved_cli_bin = str(_expand_env_path(raw_cli_bin, env))
+    return ClassifierConfig(
+        enabled=_read_bool(cls_sec, "enabled", cls_def.enabled),
+        cli_bin=resolved_cli_bin,
+        model=_read_nonempty_str(cls_sec, "model", cls_def.model),
+        timeout_secs=_read_float(
+            cls_sec,
+            "timeout_secs",
+            cls_def.timeout_secs,
+            minimum=0.0,
+            inclusive=False,
+        ),
+        max_input_chars=_read_int(
+            cls_sec,
+            "max_input_chars",
+            cls_def.max_input_chars,
+            minimum=64,
+        ),
+        auto_archive_enabled=_read_bool(
+            cls_sec,
+            "auto_archive_enabled",
+            cls_def.auto_archive_enabled,
+        ),
+    )
+
+
 def resolve_dimension(value: str | int, total: int, minimum: int = 1) -> int:
     """Resolve an absolute column/row count or percentage string against *total*."""
     computed = minimum
@@ -330,6 +657,12 @@ def load_config(
         ),
         show_status_badge=_read_bool(
             beh_sec, "show_status_badge", beh_def.show_status_badge
+        ),
+        ignore_hidden_sessions=_read_bool(
+            beh_sec, "ignore_hidden_sessions", beh_def.ignore_hidden_sessions
+        ),
+        ignore_session_prefixes=_read_prefix_tuple(
+            beh_sec, "ignore_session_prefixes", beh_def.ignore_session_prefixes
         ),
     )
 
@@ -415,6 +748,9 @@ def load_config(
         ),
     )
 
+    rules = _parse_rules(data)
+    classifier = _parse_classifier(data, env_map)
+
     return NotifyConfig(
         behavior=behavior,
         geometry=geometry,
@@ -423,4 +759,6 @@ def load_config(
         db_path=db_path,
         runtime_dir=runtime_dir,
         config_path=config_path,
+        rules=rules,
+        classifier=classifier,
     )
