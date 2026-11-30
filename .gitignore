@@ -168,6 +168,8 @@ scripts/tests/test_monitor_supermixer_asrf_cutover.py
 !.config/airgradient-monitor/config.macos.json
 !.config/glow/
 !.config/glow/glow.yml
+!.config/mdview/
+!.config/mdview/config.toml
 !.hammerspoon/
 !.hammerspoon/init.lua
 

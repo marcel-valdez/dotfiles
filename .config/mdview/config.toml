@@ -1,0 +1,9 @@
+# mdview configuration (see ~/projects/mdview_tui/docs/KEYBINDINGS.md)
+#
+# External override configs are deep-merged in order over this base config.
+# Missing included files emit a non-fatal warning and loading continues.
+include = ["~/.googlerc.d/config/mdview/config.toml"]
+
+[ask]
+compact_height_pct = 35
+expanded_height_pct = 65
