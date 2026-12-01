@@ -35,6 +35,11 @@ REAL_HOME="${HOME}"
 unset TMUX TMUX_PANE
 
 TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/test_tmux_hidden_sessions_XXXXXX")"
+# tmux puts its socket at $TMUX_TMPDIR/tmux-<uid>/default, and a socket path must
+# fit in 104 bytes on macOS (108 on Linux). macOS's per-user $TMPDIR (realpath
+# /private/var/folders/...) leaves too little room for that, so the TMUX_TMPDIR
+# dirs live under a short /tmp root instead.
+SOCK_ROOT="$(mktemp -d /tmp/tmux-hs.XXXXXX)"
 ACTIVE_TMUX_TMPDIRS=()
 
 cleanup_suite() {
@@ -44,7 +49,7 @@ cleanup_suite() {
       TMUX_TMPDIR="${td}" "${TMUX_BIN}" kill-server 2>/dev/null || true
     done
   fi
-  rm -rf "${TEST_ROOT}" 2>/dev/null || true
+  rm -rf "${TEST_ROOT}" "${SOCK_ROOT}" 2>/dev/null || true
 }
 trap cleanup_suite EXIT
 
@@ -89,7 +94,7 @@ make_fake_home() {
 
 test_cli_argument_validation() {
   local rc out empty_td
-  empty_td="$(mktemp -d "${TEST_ROOT}/empty_tmux_XXXXXX")"
+  empty_td="$(mktemp -d "${SOCK_ROOT}/empty_XXXXXX")"
 
   out="$("${CYCLE_SCRIPT}" 2>&1)"; rc=$?
   assert_eq "2" "${rc}" "missing direction exits 2"
@@ -113,7 +118,7 @@ test_cli_argument_validation() {
 
   # Detached server (0 attached clients): fails fast with clear diagnostic.
   local detached_td
-  detached_td="$(mktemp -d "${TEST_ROOT}/detached_tmux_XXXXXX")"
+  detached_td="$(mktemp -d "${SOCK_ROOT}/detached_XXXXXX")"
   ACTIVE_TMUX_TMPDIRS+=("${detached_td}")
   TMUX_TMPDIR="${detached_td}" "${TMUX_BIN}" -f /dev/null new-session -d -s solo
   out="$(TMUX_TMPDIR="${detached_td}" "${CYCLE_SCRIPT}" next 2>&1)"; rc=$?
@@ -595,7 +600,7 @@ run_pty_mode() {
   local mode="$1"
   local home td output parsed name expected actual
   home="$(make_fake_home)"
-  td="$(mktemp -d "${TEST_ROOT}/tmux_${mode}_XXXXXX")"
+  td="$(mktemp -d "${SOCK_ROOT}/${mode}_XXXXXX")"
   ACTIVE_TMUX_TMPDIRS+=("${td}")
 
   output="$(python3 "${TEST_ROOT}/driver.py" "${TMUX_BIN}" "${TMUX_CONF}" "${home}" "${td}" "${CYCLE_SCRIPT}" "${SWITCHER_SCRIPT}" "${mode}")"
