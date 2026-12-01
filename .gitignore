@@ -143,7 +143,6 @@ scripts/tests/test_monitor_supermixer_asrf_cutover.py
 !.config/systemd/user/
 !.config/systemd/user/clipboard-daemon*.service
 !.config/systemd/user/knock-daemon*.service
-!.config/systemd/user/jetski-gchat-bridge*.service
 !.config/systemd/user/whatsapp-notification.service
 !.config/systemd/user/airgradient-monitor.service
 !.config/kitty/
