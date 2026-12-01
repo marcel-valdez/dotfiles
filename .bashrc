@@ -416,3 +416,7 @@ export AGY_CLI_AUTO_COMPACT_OVERRIDE='35%'
 if [[ -r "${HOME}/.bashrc.local" ]]; then
   source "${HOME}/.bashrc.local"
 fi
+
+# Finish with a successful command so the first prompt's [Exit: ...]
+# (PIPESTATUS) does not show the status of the test above.
+true
