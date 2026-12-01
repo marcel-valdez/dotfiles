@@ -12,7 +12,8 @@
 #   4. End-to-end PTY hint lifecycle: repeat refresh, repeat-time expiration,
 #      early-exit key pass-through, status-right daemon coexistence, untimed
 #      -T move entry (-d 0) + menu opening + transition to timed nudge hint,
-#      and built-in viewport panning hints (S-Arrow / DC)
+#      built-in viewport panning hints (S-Arrow / DC), and a SWAP WINDOW hint
+#      that redraws the window list on every press
 #   5. Idempotent double reload and clean show-messages
 #
 # On tmux <3.8 (e.g. 3.7b, the gMac's tmux before Homebrew's 3.8) the 3.8+
@@ -263,6 +264,10 @@ try:
   check(results, "tiled @hint_resize shows resize pane", True, "resize pane" in tiled_resize and "left/top" not in tiled_resize)
   check(results, "tiled @hint_move shows floating pane only", True, "floating pane only" in tiled_move and "snap" not in tiled_move)
   check(results, "tiled @hint_move_nudge shows floating pane only", True, "floating pane only" in tiled_nudge)
+  # SWAP WINDOW redraws status-left + the window list: status-format[0] minus status-right
+  status_lw = tmux("show-options", "-gqv", "@hint_status_lw").stdout.strip()
+  check(results, "@hint_status_lw keeps status-left and the window list, drops status-right", True,
+        "status-left" in status_lw and "#{W:" in status_lw and "status-right" not in status_lw)
 
   # Create split pane and second window for interactive tests
   tmux("split-window", "-h", "cat")
@@ -316,6 +321,32 @@ try:
   check(results, "Prefix + M-Right shows SWAP WINDOW hint", True, "SWAP WINDOW" in out_swap_w and "M-←: left" in out_swap_w)
   time.sleep(1.1)
   drain_plain(0.1)
+
+  # 5b. tmux doesn't redraw the status bar while a message is up, so the SWAP WINDOW
+  #     hint redraws the window list itself: every press must show the new order.
+  home_window = tmux("display-message", "-p", "#{window_id}").stdout.strip()
+  swap_names = ("sw-one", "sw-two", "sw-three")
+  swap_ids = [tmux("new-window", "-P", "-F", "#{window_id}", "-n", n, "cat").stdout.strip() for n in swap_names]
+  drain_plain(0.15)
+
+  def window_order(out: str) -> list:
+    # Order of the sw-* names in the last status line drawn (status-left "#S" starts it).
+    frame = out[out.rfind("hinttest"):]
+    return [n for _, n in sorted((frame.find(n), n) for n in swap_names if n in frame)]
+
+  out_l1 = send_raw(PREFIX + KEYS["M-Left"])
+  check(results, "1st M-Left: SWAP WINDOW hint shows the new window order", ["sw-one", "sw-three", "sw-two"], window_order(out_l1))
+  out_l2 = send_raw(KEYS["M-Left"])
+  check(results, "2nd M-Left: SWAP WINDOW hint shows the new window order", ["sw-three", "sw-one", "sw-two"], window_order(out_l2))
+  check(results, "SWAP WINDOW hint shows its keys in place of status-right", True,
+        "SWAP WINDOW" in out_l2 and "M-→: right" in out_l2 and "DAEMON_TICK_MARKER" not in out_l2)
+  time.sleep(1.1)
+  out_l_exp = drain_plain(0.15)
+  check(results, "status bar keeps the swapped order after the hint expires", ["sw-three", "sw-one", "sw-two"], window_order(out_l_exp))
+  for wid in swap_ids:
+    tmux("kill-window", "-t", wid)
+  tmux("select-window", "-t", home_window)
+  drain_plain(0.15)
 
   out_pan = send_raw(PREFIX + KEYS["S-Right"])
   check(results, "built-in Prefix + S-Right shows PAN VIEWPORT hint", True, "PAN VIEWPORT" in out_pan and "S-←/→/↑/↓: pan 10" in out_pan)

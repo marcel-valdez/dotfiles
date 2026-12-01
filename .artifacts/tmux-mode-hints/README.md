@@ -22,7 +22,7 @@ Two server command aliases drive the hints in `.tmux.conf`:
 | **Floating pane move** *(built-in `3.8+`)* | `Prefix + g` (`-T move`) | `1`–`4`/`Arrows` (snap), `M-1`–`4`/`M-Arrows` (half), `0` (fill), `,`/`.` (menus), `C-Arrows` (10-cell nudge), `C-S-Arrows` (1-cell nudge) | Stays visible (`-d 0`) while waiting in `-T move`; one-shot keys execute and dismiss it; `C-`/`C-S-Arrows` transition to the 1000 ms repeat nudge hint. |
 | **Cycle panes** | `Prefix + C-n` / `C-p` | `C-n` (next), `C-p` (prev, keeps zoom) | Timed repeat hint (1000 ms). |
 | **Swap panes** | `Prefix + M-Up` / `M-Down` | `M-Up` (swap up), `M-Down` (swap down) | Timed repeat hint (1000 ms). |
-| **Swap windows** | `Prefix + M-Left` / `M-Right` | `M-Left` (move left), `M-Right` (move right) | Timed repeat hint (1000 ms). |
+| **Swap windows** | `Prefix + M-Left` / `M-Right` | `M-Left` (move left), `M-Right` (move right) | Timed repeat hint (1000 ms) that redraws status-left and the window list on every press, with the keys where status-right normally is, so each swap shows as it happens. |
 | **Pan viewport** *(built-in `3.2+`)* | `Prefix + S-Arrows` / `Del` (`DC`) | `S-Arrows` (pan 10 cells), `Del` (reset centering) | Timed repeat hint (1000 ms). |
 
 ## Important `display-message` Caveats
@@ -34,6 +34,7 @@ Two server command aliases drive the hints in `.tmux.conf`:
 - **Avoid error keywords in hint text.** `display-message` output is recorded in `tmux show-messages`, and regression tests scan `show-messages` for words like `error`, `invalid`, `unknown`, and `can't`.
 - **Trigger timing:** For `prefix`-table `-r` bindings, the hint appears after the first action key (e.g. `C-a` then `C-Right`), not on bare `C-a`, because tmux does not yet know which repeat group you intend to enter. Dedicated key tables (`Prefix + g`) show their hint immediately upon entry.
 - **Status daemon compatibility:** `scripts/tmux_status_daemon.sh` updates `status-right` every second via `tmux set -g status-right ...`; tmux keeps an active `display-message` visible across those updates until its timer expires or a key dismisses it.
+- **A message freezes the status bar.** tmux does not redraw the status bar while a message is up: before 3.8 the message replaces it, and 3.8 draws the message over a frozen copy of it. A hint for an action that only shows in the status bar must draw that part itself. Otherwise, the change stays hidden until the hint expires. Window swaps are the only such case: `@hint_win_swap` expands `@hint_status_lw`, which is `status-format[0]` with its status-right section cut off at load time by a `#{s/...}` substitution. `fill=` repaints the rest of the line in status-style's background.
 
 ## Regression Tests
 
