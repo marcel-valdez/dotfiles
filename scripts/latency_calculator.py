@@ -162,7 +162,7 @@ def stream_stdin(stdin) -> Iterable[float]:
             yield sample(float(line))
 
 
-class Unbuffered(object):
+class Unbuffered:
     def __init__(self, stream):
         self.stream = stream
 

@@ -689,7 +689,7 @@ class SyncEngine:
         rel_path = os.path.relpath(full_path, self.output_dir)
         if self._is_path_ignored(rel_path) or is_staging_only(rel_path):
           continue
-        base_name, ext = os.path.splitext(f)
+        _, ext = os.path.splitext(f)
         if f != 'METADATA' and ext not in ALLOWED_EXTENSIONS:
           continue
         remote_files[rel_path] = {
