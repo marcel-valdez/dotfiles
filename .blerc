@@ -113,7 +113,7 @@ bleopt complete_menu_complete_opts=insert-selection
 # Allows typing to filter the menu while it is open
 bleopt complete_menu_filter=1
 # What it does: Timeout (ms) before giving up on an auto-complete calculation.
-bleopt complete_timeout_auto=2000
+bleopt complete_timeout_auto=500
 # What it does: Timeout (ms) specifically for bash compgen variables.
 bleopt complete_timeout_compvar=200
 # Verifies bash syntax before executing.
@@ -163,3 +163,10 @@ bleopt term_modifyOtherKeys_external=0
 ble-import -d integration/fzf-completion
 ble-import -d integration/fzf-key-bindings
 ble-import -d integration/fzf-menu
+
+# Async cached tilde/user completion + carapace auto-complete timeout guard
+# (prevents >12s freezes on large NSS /etc/passwd.cache DBs and huge monorepo dirs).
+if [[ -r "${HOME}/lib/blesh_tilde_cache.sh" ]]; then
+  source "${HOME}/lib/blesh_tilde_cache.sh"
+  blesh_tilde::install_hooks
+fi
