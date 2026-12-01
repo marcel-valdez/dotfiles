@@ -43,3 +43,10 @@ bash ~/scripts/tests/test_tmux_floating_keybindings.sh
 bash ~/scripts/tests/test_tmux_pane_index_switch.sh
 bash ~/scripts/tests/test_tmux_osc52.sh
 ```
+
+## tmux < 3.8 fallback
+
+The floating-pane bindings need tmux 3.8+. On an older tmux the config still loads, with these fallbacks:
+
+- tmux 3.7b can already create floating panes with `new-pane`, but the config skips every 3.8+ binding: there is no `Prefix + g` move table and no `C-S-Arrow` border resize. The `< 3.8` branch therefore sets `@hint_resize` to the plain `C-←/→/↑/↓: resize pane` text, so the hint on a floating pane never lists keys that are not bound. (3.7b's `resize-pane -L`/`-R` do not change a floating pane's width.)
+- On tmux < 3.8, `test_tmux_mode_hints.sh` runs `< 3.8` checks in place of the 3.8+ scenarios. To run them, set `TMUX_BIN` to a tmux 3.7b binary.
