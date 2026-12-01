@@ -34,13 +34,14 @@
 (with-library at-office)
 
 ;; Machine-local settings that are never committed live in ~/.emacs.local (the
-;; repository only tracks a commented template of it).  It is loaded right after
-;; host-role detection so it can override the `at-office-is-*' flags; errors in
-;; it are reported without aborting the rest of this file.
-(let ((local-init (expand-file-name "~/.emacs.local")))
-  (when (file-readable-p local-init)
-    (with-demoted-errors "Error loading ~/.emacs.local: %S"
-      (load local-init nil t t))))
+;; repository only tracks a commented template of it).  Route Emacs Custom and
+;; `package-list-packages' writes there too so interactive changes never dirty
+;; tracked ~/.emacs.  Loaded right after host-role detection so it can override
+;; `at-office-is-*' flags; errors are reported without aborting init.
+(setq custom-file (expand-file-name "~/.emacs.local"))
+(when (file-readable-p custom-file)
+  (with-demoted-errors "Error loading ~/.emacs.local: %S"
+    (load custom-file nil t t)))
 ;; initialize use-package
 (unless (package-installed-p 'use-package)
   (package-refresh-contents)
@@ -79,13 +80,19 @@
 (blink-cursor-mode 0)                   ; Prefer a still cursor
 ; (delete-selection-mode 1)               ; Replace region when inserting text
 (global-subword-mode 1)                 ; always enable identification of JavaStyleWords
-(column-number-mode)                    ; show column number on status bar
+(column-number-mode 1)                  ; show column number on status bar
 (global-auto-revert-mode)               ; automatically refresh file if they are changed from underneath
 (mouse-avoidance-mode 'exile)           ; Avoid collision of mouse with point
 (put 'downcase-region 'disabled nil)    ; Enable downcase-region
 (put 'upcase-region 'disabled nil)      ; Enable upcase-region
 (set-default-coding-systems 'utf-8)     ; Default to utf-8 encoding
 (menu-bar-mode -1)                      ; Disable the top menu bar
+(when (fboundp 'tool-bar-mode)
+  (tool-bar-mode -1))                   ; Disable the top tool bar
+;; Shared defaults previously stored in auto-generated custom-set-variables.
+(display-time-mode 1)
+(global-display-line-numbers-mode 1)
+(add-to-list 'safe-local-variable-values '(xref-etags-mode . t))
 (repeat-mode t)                         ; Enable repeat keymaps
 
 (with-library cl-generic)
@@ -102,18 +109,39 @@
 ;; Enable recentf mode so we can easily open recently closed files
 (recentf-mode)
 
+;; Default theme for both terminal and GUI Emacs unless overridden locally via
+;; `custom-enabled-themes' in ~/.emacs.local.
+(use-package atom-one-dark-theme
+  :ensure t
+  :defer t
+  :init
+  (unless custom-enabled-themes
+    (load-theme 'atom-one-dark t)))
+
+(defun marcel/apply-shared-faces (specs)
+  "Apply shared face SPECS without overwriting or polluting `custom-file'.
+Any face already saved by Custom in ~/.emacs.local (`saved-face') is left
+untouched so machine-local overrides win, and `saved-face' is cleared on
+faces applied here so `custom-save-all' does not copy them into ~/.emacs.local."
+  (let (to-apply)
+    (dolist (spec specs)
+      (unless (get (car spec) 'saved-face)
+        (push spec to-apply)))
+    (when to-apply
+      (setq to-apply (nreverse to-apply))
+      (apply #'custom-theme-set-faces 'user to-apply)
+      (dolist (spec to-apply)
+        (put (car spec) 'saved-face nil)))))
+
 (if window-system
     (progn
       ;; These are all undesirable wasted space.
-      (tool-bar-mode -1)
       (scroll-bar-mode -1)
-      (load-theme 'modus-vivendi t)
-      (global-display-line-numbers-mode t)
       ;; emacs control the cursor type in GUI mode.
       (setq-default cursor-type '(bar . 3))
-      ;; We're actually able to control the font in GUI mode
-      ;;  '(default ((t (:family "Azeret Mono" :foundry "NONE" :slant normal :weight normal :height 105 :width normal))))
-      (set-face-attribute 'default nil :family "Azeret Mono" :height 105)))
+      ;; Shared GUI default font unless overridden in ~/.emacs.local.
+      (marcel/apply-shared-faces
+       '((default ((t (:family "Azeret Mono" :height 105))))))))
 ;; Set font colors
 (set-face-attribute 'lazy-highlight nil
                     :background "#181869"
@@ -802,87 +830,51 @@
     (eval-after-load 'js-mode
       '(add-hook 'js-mode-hook 'flymake-jslint-load))))
 
-(custom-set-variables
- ;; custom-set-variables was added by Custom.
- ;; If you edit it by hand, you could mess it up, so be careful.
- ;; Your init file should contain only one such instance.
- ;; If there is more than one, they won't work right.
- '(blink-cursor-mode nil)
- '(column-number-mode t)
- '(custom-enabled-themes '(modus-vivendi-tinted))
- '(display-time-mode t)
- '(elpy-formatter 'black)
- '(elpy-rpc-virtualenv-path 'current)
- '(global-display-line-numbers-mode t)
- '(menu-bar-mode nil)
- '(package-selected-packages
-   '(auto-complete beframe better-defaults company company-ctags
-                   company-jedi company-lua csharp-mode cycle-resize
-                   dap-mode eglot-java el-get erc-status-sidebar
-                   flycheck flycheck-checkbashisms flycheck-package
-                   flycheck-tip flymake-shellcheck flyspell-correct
-                   flyspell-correct-helm format-all fzf ggtags git
-                   gptel graphviz-dot-mode gtags helm helm-dash
-                   helm-descbinds helm-flycheck helm-git helm-grepint
-                   helm-gtags helm-helm-commands helm-ispell
-                   helm-ls-git helm-proc helm-pydoc helm-rubygems-org
-                   helm-themes helm-wordnet helm-xref hgignore-mode
-                   javascript-mode js-auto-format-mode lua-mode
-                   markdown-mode markdown-preview-mode markdown-toc
-                   markdownfmt multi-term multiple-cursors omnisharp
-                   pylint rjsx-mode rotate telephone-line undo-tree
-                   use-package use-package-ensure-system-package
-                   use-ttf web-beautify xclip xterm-color
-                   zeal-at-point zoom-window))
- '(safe-local-variable-values '((xref-etags-mode . t)))
- '(tool-bar-mode nil))
-(custom-set-faces
- ;; custom-set-faces was added by Custom.
- ;; If you edit it by hand, you could mess it up, so be careful.
- ;; Your init file should contain only one such instance.
- ;; If there is more than one, they won't work right.
- '(ac-candidate-face ((t (:inherit popup-face))))
- '(bg:erc-color-face2 ((t (:background "blue1"))))
- '(company-preview-common ((t (:inherit (company-tooltip-selection company-tooltip)))))
- '(company-tooltip ((t (:background "black" :foreground "gray46"))))
- '(company-tooltip-common ((t (:foreground "brightwhite" :weight extra-bold))))
- '(company-tooltip-scrollbar-thumb ((t (:background "brightcyan"))))
- '(company-tooltip-scrollbar-track ((t (:background "cyan"))))
- '(company-tooltip-selection ((t (:background "brightblack"))))
- '(completions-common-part ((t (:foreground "dodgerblue1"))))
- '(custom-comment-tag ((t (:foreground "deepskyblue1"))))
- '(custom-group-tag ((t (:inherit variable-pitch :foreground "dodgerblue2" :weight bold :height 1.2))))
- '(custom-variable-obsolete ((t (:foreground "dodgerblue2"))))
- '(custom-variable-tag ((t (:foreground "dodgerblue2" :weight bold))))
- '(diff-added ((t (:inherit diff-changed :extend t :background "darkolivegreen4"))))
- '(diff-file-header ((t (:extend t :background "gray1" :weight bold))))
- '(diff-header ((t (:extend t :background "gray16"))))
- '(diff-refine-added ((t (:inherit diff-refine-changed :background "darkgreen"))))
- '(diff-refine-removed ((t (:inherit diff-refine-changed :background "firebrick3"))))
- '(diff-removed ((t (:inherit diff-changed :extend t :background "firebrick4"))))
- '(font-lock-comment-face ((t (:foreground "gray27"))))
- '(font-lock-function-name-face ((t (:foreground "dodgerblue2"))))
- '(font-lock-string-face ((t (:foreground "tan"))))
- '(fringe ((t (:background "gray15"))))
- '(gptel-context-highlight-face ((t (:extend t :background "#000020"))))
- '(helm-selection ((t (:background "gray1" :foreground "cornflowerblue"))))
- '(help-key-binding ((t (:background "gray10" :foreground "royalblue" :box (:line-width (1 . -1) :color "gray5")))))
- '(highlight ((t (:background "midnightblue"))))
- '(highlight-indent-face ((t (:background "gray23"))))
- '(minibuffer-prompt ((t (:foreground "dodgerblue2"))))
- '(org-agenda-structure ((t (:foreground "royalblue"))))
- '(org-drawer ((t (:foreground "royalblue"))))
- '(org-hide ((t (:inherit fixed-pitch :foreground "gray7"))))
- '(org-table ((t (:inherit fixed-pitch :foreground "royalblue"))))
- '(package-status-dependency ((t (:inherit package-status-installed :foreground "chartreuse4"))))
- '(package-status-installed ((t (:inherit font-lock-comment-face :foreground "seagreen"))))
- '(region ((t (:background "gray16"))))
- '(sh-quoted-exec ((t (:foreground "chocolate1"))))
- '(shadow ((t (:foreground "gray27"))))
- '(show-paren-match ((t (:background "steelblue"))))
- '(telephone-line-accent-active ((t (:inherit mode-line :background "gray11" :foreground "brightwhite"))))
- '(telephone-line-accent-inactive ((t (:inherit mode-line-inactive :background "gray35" :foreground "gray74"))))
- '(telephone-line-warning ((t (:inherit warning :foreground "firebrick" :strike-through nil :underline nil))))
- '(whitespace-line ((t (:background "gray12")))))
+;; Shared face overrides kept explicitly in ~/.emacs so Emacs Custom writes
+;; remain confined to ~/.emacs.local (`custom-file').
+(marcel/apply-shared-faces
+ '((ac-candidate-face ((t (:inherit popup-face))))
+   (bg:erc-color-face2 ((t (:background "blue1"))))
+   (company-preview-common ((t (:inherit (company-tooltip-selection company-tooltip)))))
+   (company-tooltip ((t (:background "black" :foreground "gray46"))))
+   (company-tooltip-common ((t (:foreground "brightwhite" :weight extra-bold))))
+   (company-tooltip-scrollbar-thumb ((t (:background "brightcyan"))))
+   (company-tooltip-scrollbar-track ((t (:background "cyan"))))
+   (company-tooltip-selection ((t (:background "brightblack"))))
+   (completions-common-part ((t (:foreground "dodgerblue1"))))
+   (custom-comment-tag ((t (:foreground "deepskyblue1"))))
+   (custom-group-tag ((t (:inherit variable-pitch :foreground "dodgerblue2" :weight bold :height 1.2))))
+   (custom-variable-obsolete ((t (:foreground "dodgerblue2"))))
+   (custom-variable-tag ((t (:foreground "dodgerblue2" :weight bold))))
+   (diff-added ((t (:inherit diff-changed :extend t :background "darkolivegreen4"))))
+   (diff-file-header ((t (:extend t :background "gray1" :weight bold))))
+   (diff-header ((t (:extend t :background "gray16"))))
+   (diff-refine-added ((t (:inherit diff-refine-changed :background "darkgreen"))))
+   (diff-refine-removed ((t (:inherit diff-refine-changed :background "firebrick3"))))
+   (diff-removed ((t (:inherit diff-changed :extend t :background "firebrick4"))))
+   (font-lock-comment-face ((t (:foreground "gray27"))))
+   (font-lock-function-name-face ((t (:foreground "dodgerblue2"))))
+   (font-lock-string-face ((t (:foreground "tan"))))
+   (fringe ((t (:background "gray15"))))
+   (gptel-context-highlight-face ((t (:extend t :background "#000020"))))
+   (helm-selection ((t (:background "gray1" :foreground "cornflowerblue"))))
+   (help-key-binding ((t (:background "gray10" :foreground "royalblue" :box (:line-width (1 . -1) :color "gray5")))))
+   (highlight ((t (:background "midnightblue"))))
+   (highlight-indent-face ((t (:background "gray23"))))
+   (minibuffer-prompt ((t (:foreground "dodgerblue2"))))
+   (org-agenda-structure ((t (:foreground "royalblue"))))
+   (org-drawer ((t (:foreground "royalblue"))))
+   (org-hide ((t (:inherit fixed-pitch :foreground "gray7"))))
+   (org-table ((t (:inherit fixed-pitch :foreground "royalblue"))))
+   (package-status-dependency ((t (:inherit package-status-installed :foreground "chartreuse4"))))
+   (package-status-installed ((t (:inherit font-lock-comment-face :foreground "seagreen"))))
+   (region ((t (:background "gray16"))))
+   (sh-quoted-exec ((t (:foreground "chocolate1"))))
+   (shadow ((t (:foreground "gray27"))))
+   (show-paren-match ((t (:background "steelblue"))))
+   (telephone-line-accent-active ((t (:inherit mode-line :background "gray11" :foreground "brightwhite"))))
+   (telephone-line-accent-inactive ((t (:inherit mode-line-inactive :background "gray35" :foreground "gray74"))))
+   (telephone-line-warning ((t (:inherit warning :foreground "firebrick" :strike-through nil :underline nil))))
+   (whitespace-line ((t (:background "gray12"))))))
 
 ;;; .emacs ends here
