@@ -73,13 +73,15 @@
 (with-library at-office)
 
 ;; Machine-local settings that are never committed live in ~/.emacs.local (the
-;; repository only tracks a commented template of it).  It is loaded right after
-;; host-role detection so it can override the `at-office-is-*' flags; errors in
-;; it are reported without aborting the rest of this file.
-(let ((local-init (expand-file-name "~/.emacs.local")))
-  (when (file-readable-p local-init)
-    (with-demoted-errors "Error loading ~/.emacs.local: %S"
-      (load local-init nil t t))))
+;; repository only tracks a commented template of it).  Route Emacs Custom and
+;; `package-list-packages' writes there too so interactive changes never dirty
+;; tracked ~/.emacs.  Loaded right after host-role detection so it can override
+;; `at-office-is-*' flags; errors are reported without aborting init.
+(setq custom-file (expand-file-name "~/.emacs.local"))
+(when (file-readable-p custom-file)
+  (with-demoted-errors "Error loading ~/.emacs.local: %S"
+    (load custom-file nil t t)))
+
 (use-package flycheck
   :ensure t
   :config
@@ -88,6 +90,13 @@
 
 ;; Remove the menu bar (get one extra line of real estate
 (menu-bar-mode -1)
+(when (fboundp 'tool-bar-mode)
+  (tool-bar-mode -1))
+;; Shared UI defaults previously stored in auto-generated custom-set-variables.
+(column-number-mode 1)
+(line-number-mode 1)
+(show-paren-mode 1)
+(setq warning-suppress-types '((comp)))
 ;; Enable the mouse when running inside xterm
 (xterm-mouse-mode t)
 ;; Enable smart repeat key hotkeys.
@@ -99,6 +108,15 @@
 ;; Enable recentf mode so we can easily open recently close files
 (recentf-mode)
 
+;; Default theme for both terminal and GUI Emacs unless overridden locally via
+;; `custom-enabled-themes' in ~/.emacs.local.
+(use-package atom-one-dark-theme
+  :ensure t
+  :defer t
+  :init
+  (unless custom-enabled-themes
+    (load-theme 'atom-one-dark t)))
+
 (if window-system
     (progn
       (use-package default-text-scale
@@ -106,8 +124,9 @@
         :config
         (default-text-scale-mode))
       (global-display-line-numbers-mode t)
-      (custom-set-faces '(default ((t (:family "JetBrains Mono" :height 150 :weight regular :width normal :foundry "nil" :inherit nil :extend nil)))))
-      (load-theme 'company-dark t)
+      (custom-theme-set-faces
+       'user
+       '(default ((t (:family "JetBrains Mono" :height 150 :weight regular :width normal :foundry "nil" :inherit nil :extend nil)))))
 ;;      (global-unset-key (kbd "C-x C-+"))
 ;;      (global-set-key (kbd "C-x C-+") '(lambda () (interactive) (change-font-height +2)))
 ;;      (global-unset-key (kbd "C-x C--"))
@@ -115,7 +134,8 @@
       (global-display-line-numbers-mode)
       (scroll-bar-mode -1))
   (progn
-    (custom-set-faces
+    (custom-theme-set-faces
+     'user
      '(vertical-border
        ((t
          (:inherit mode-line-inactive :background "#1c1c1c" :foreground "#1c1c1c")))))))
@@ -672,52 +692,10 @@
   (setq-local graphviz-dot-indent-width 2))
 (add-hook 'prog-mode-hook 'set-custom-indent)
 
-;;; .emacs ends here
-
-;; theme configuration starts here
-(custom-set-variables
- ;; custom-set-variables was added by Custom.
- ;; If you edit it by hand, you could mess it up, so be careful.
- ;; Your init file should contain only one such instance.
- ;; If there is more than one, they won't work right.
- '(c-basic-offset 2 t)
- '(cider-agent-complex-task-model "agent_gemini_3_pro_preview")
- '(cider-agent-simple-coding-model "chat_with_edits_gemini_for_google_2_5_pro")
- '(column-number-mode t)
- '(custom-enabled-themes '(tango-dark))
- '(custom-safe-themes
-   '("6068d911f0ad3f9e6834d4849038ef3a317510f23683ff9656da7d49a5ab3ed5"
-     "d4890c4d8d262c61decb7c0e43b1dc5c92b378e9acada6c04d9e94f00cc70ead"
-     "4badd47b5ba16df46b849137903f2210d344f3c7021e979ff8ed68b8c3827d84"
-     default))
- '(graphviz-dot-indent-width 2 t)
- '(line-number-mode t)
- '(package-selected-packages
-   '(apache-mode async bar-cursor beframe bind-chord bm boxquote
-		 browse-kill-ring centaur-tabs color-theme-approximate
-		 color-theme-modern comany-mode company-mode dart-mode
-		 dash default-text-scale diminish eat editorconfig
-		 eglot epl eproject ess f flymake flymake-pyrefly
-		 flymake-shellcheck folding fzf git-modes goto-chg
-		 graphviz-dot-mode helm-flycheck helm-lsp helm-xref ht
-		 htmlize ido-completing-read+ imenu-list initsplit
-		 llm-goose lsp-ui lv markdown-mode memoize multi-term
-		 multiple-cursors nav-flash ox-gfm ox-html5slide
-		 ox-pandoc perspective pkg-info popup puppet-mode
-		 rotate rust-mode s session tabbar telephone-line
-		 term-run treemacs-perspective undo-tree use-package
-		 use-package-chords vterm w3m which-key windresize
-		 xclip yaml-mode yasnippet yasnippet-snippets
-		 zenburn-theme))
- '(show-paren-mode t)
- '(tool-bar-mode nil)
- '(warning-suppress-types '((comp))))
-(custom-set-faces
- ;; custom-set-faces was added by Custom.
- ;; If you edit it by hand, you could mess it up, so be careful.
- ;; Your init file should contain only one such instance.
- ;; If there is more than one, they won't work right.
- '(default ((t (:family "JetBrains Mono" :height 150 :weight regular :width normal :foundry "nil" :inherit nil :extend nil))))
+;; Shared face overrides kept explicitly in ~/.emacs so Emacs Custom writes
+;; remain confined to ~/.emacs.local (`custom-file`).
+(custom-theme-set-faces
+ 'user
  '(clang-include-fixer-highlight ((t (:background "white"))))
  '(diff-added ((t (:inherit diff-changed :extend t :background "#338833"))))
  '(diff-indicator-added ((t (:inherit diff-added :foreground "#055505"))))
@@ -733,5 +711,8 @@
  '(vertical-border ((t (:inherit mode-line-inactive :background "#1c1c1c" :foreground "#1c1c1c"))))
  '(warning ((t (:foreground "brightyellow" :underline t))))
  '(whitespace-line ((t (:background "color-238")))))
+
 (put 'upcase-region 'disabled nil)
 (put 'downcase-region 'disabled nil)
+
+;;; .emacs ends here
