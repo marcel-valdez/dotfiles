@@ -10,6 +10,9 @@
 # 5. Interactive 'g' keypress triggers gcert invocation
 # 6. Escape sequence noise immunity (Kitty focus events ^[[I / ^[[O)
 # 7. Non-Google pass-through when gcertstatus is not in PATH
+# 8-10. gmosh timeline logging and auto-reconnect (HTTP 502, expired creds)
+# 11. --kitten connects with `kitten ssh`, even when USE_GMOSH=1
+# 12-13. --kitten falls back to ssh without kitten or outside a kitty window
 # ==============================================================================
 
 set -euo pipefail
@@ -400,6 +403,86 @@ EOF
   assert_eq "Darwin mode re-invoked gmosh after lsof HTTP 502 detection" "2" "${final_calls}"
   assert_true "Darwin mode logged Server Expired HTTP 502 event" \
     "echo '${output}' | grep -q 'Server Expired: Remote gmosh-server exited'"
+}
+
+# Mock that records its argv as a JSON list in $1's file, then exits 0.
+write_argv_logger() {
+  local path="$1"
+  local log_file="$2"
+  cat << EOF > "${path}"
+#!/usr/bin/env bash
+python3 -c 'import json, sys; open(sys.argv[1], "w").write(json.dumps(sys.argv[2:]))' "${log_file}" "\$@"
+exit 0
+EOF
+  chmod +x "${path}"
+}
+
+REMOTE_ATTACH='exec "${HOME}/.googlerc.d/bin/tmux-tagged-attach" tag1 attach -t gtd'
+
+echo "--- Test 11: --kitten Connects With 'kitten ssh', Even When USE_GMOSH=1 ---"
+{
+  cat << 'EOF' > "${MOCK_BIN}/gcertstatus"
+#!/usr/bin/env bash
+exit 0
+EOF
+  chmod +x "${MOCK_BIN}/gcertstatus"
+  KITTEN_ARGV_LOG="${TEST_TMP}/test11_kitten_argv.json"
+  GMOSH_ARGV_LOG="${TEST_TMP}/test11_gmosh_argv.json"
+  write_argv_logger "${MOCK_BIN}/kitten" "${KITTEN_ARGV_LOG}"
+  write_argv_logger "${MOCK_BIN}/gmosh" "${GMOSH_ARGV_LOG}"
+
+  rc=0
+  output=$(USE_GMOSH=1 KITTY_WINDOW_ID=1 HOME="${TEST_TMP}" PATH="${MOCK_BIN}:${PATH}" \
+    timeout 5s bash "${TARGET_SCRIPT}" --kitten -ttY gcloud --remote-sh "${REMOTE_ATTACH}" \
+    2>&1) || rc=$?
+
+  assert_eq "--kitten exits UNRETRIABLE_SUCCESS (129) when the session ends cleanly" "129" "${rc}"
+  assert_eq "kitten ssh gets the ssh flags, host and remote command" \
+    '["ssh", "-o", "ConnectTimeout=5", "-ttY", "gcloud", "exec \"${HOME}/.googlerc.d/bin/tmux-tagged-attach\" tag1 attach -t gtd"]' \
+    "$(cat "${KITTEN_ARGV_LOG}" 2>/dev/null)"
+  assert_true "gmosh is not used although USE_GMOSH=1" "[[ ! -e '${GMOSH_ARGV_LOG}' ]]"
+}
+
+echo "--- Test 12: --kitten Falls Back to ssh When kitten Is Not Installed ---"
+{
+  NOKITTEN_BIN="${TEST_TMP}/nokitten_bin"
+  mkdir -p "${NOKITTEN_BIN}"
+  cat << 'EOF' > "${NOKITTEN_BIN}/gcertstatus"
+#!/usr/bin/env bash
+exit 0
+EOF
+  chmod +x "${NOKITTEN_BIN}/gcertstatus"
+  SSH_ARGV_LOG="${TEST_TMP}/test12_ssh_argv.json"
+  write_argv_logger "${NOKITTEN_BIN}/ssh" "${SSH_ARGV_LOG}"
+
+  rc=0
+  output=$(USE_GMOSH=0 KITTY_WINDOW_ID=1 HOME="${TEST_TMP}" PATH="${NOKITTEN_BIN}:/usr/bin:/bin" \
+    timeout 5s bash "${TARGET_SCRIPT}" --kitten -ttY gcloud --remote-sh "${REMOTE_ATTACH}" \
+    2>&1) || rc=$?
+
+  assert_eq "fallback exits 129 when the session ends cleanly" "129" "${rc}"
+  assert_eq "plain ssh gets the same flags, host and remote command" \
+    '["-o", "ConnectTimeout=5", "-ttY", "gcloud", "exec \"${HOME}/.googlerc.d/bin/tmux-tagged-attach\" tag1 attach -t gtd"]' \
+    "$(cat "${SSH_ARGV_LOG}" 2>/dev/null)"
+  assert_true "warns that kitten is missing" "grep -q 'kitten not found' <<< \"\${output}\""
+}
+
+echo "--- Test 13: --kitten Falls Back to ssh Outside a kitty Window ---"
+{
+  KITTEN_ARGV_LOG="${TEST_TMP}/test13_kitten_argv.json"
+  SSH_ARGV_LOG="${TEST_TMP}/test13_ssh_argv.json"
+  write_argv_logger "${MOCK_BIN}/kitten" "${KITTEN_ARGV_LOG}"
+  write_argv_logger "${MOCK_BIN}/ssh" "${SSH_ARGV_LOG}"
+
+  rc=0
+  output=$(env -u KITTY_WINDOW_ID USE_GMOSH=0 HOME="${TEST_TMP}" PATH="${MOCK_BIN}:${PATH}" \
+    timeout 5s bash "${TARGET_SCRIPT}" --kitten -ttY gcloud --remote-sh "${REMOTE_ATTACH}" \
+    2>&1) || rc=$?
+
+  assert_eq "fallback exits 129 when the session ends cleanly" "129" "${rc}"
+  assert_true "kitten ssh is not used outside kitty" "[[ ! -e '${KITTEN_ARGV_LOG}' ]]"
+  assert_true "plain ssh is used instead" "[[ -s '${SSH_ARGV_LOG}' ]]"
+  assert_true "warns that a kitty window is needed" "grep -q 'KITTY_WINDOW_ID' <<< \"\${output}\""
 }
 
 echo "=============================================================================="
