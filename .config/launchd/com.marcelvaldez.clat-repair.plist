@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- System LaunchDaemon (root): restarts the wired network service when
+       macOS's CLAT46 (IPv4 over the IPv6-only office network) breaks after a
+       wake. Installed as a root-owned copy by ~/scripts/install_clat_repair.sh,
+       which also copies ~/scripts/clat_repair.sh to the path below; never
+       symlink these into /Library (root would run user-writable files). -->
+  <key>Label</key>
+  <string>com.marcelvaldez.clat-repair</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>/Library/PrivilegedHelperTools/com.marcelvaldez.clat-repair.sh</string>
+  </array>
+  <!-- Every 60 s; an interval missed during sleep fires right after the wake. -->
+  <key>StartInterval</key>
+  <integer>60</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/var/log/clat-repair.log</string>
+  <key>StandardErrorPath</key>
+  <string>/var/log/clat-repair.log</string>
+</dict>
+</plist>
