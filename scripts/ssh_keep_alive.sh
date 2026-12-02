@@ -27,8 +27,12 @@ use_gmosh=0
 if [[ "${USE_GMOSH:-0}" == "1" ]]; then
   use_gmosh=1
 fi
+# --kitten connects with `kitten ssh` (kitty's ssh wrapper: shell integration,
+# terminfo, clipboard) instead of gmosh/ssh. --gmosh and --kitten select the
+# transport; the last one given wins.
+use_kitten=0
 
-# Order-independent Bash 3.2-safe option parser extracting --gmosh,
+# Order-independent Bash 3.2-safe option parser extracting --gmosh, --kitten,
 # --remote-sh <cmd>, SSH flags (including value-taking flags), <target_host>,
 # and any trailing positional remote command arguments.
 remote_sh_cmd=""
@@ -51,6 +55,12 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --gmosh)
       use_gmosh=1
+      use_kitten=0
+      shift
+      ;;
+    --kitten)
+      use_kitten=1
+      use_gmosh=0
       shift
       ;;
     --remote-sh)
@@ -95,6 +105,22 @@ done
 if [[ ${use_gmosh} -eq 1 ]] && ! command -v gmosh &>/dev/null; then
   log::warn "gmosh not found in PATH, falling back to ssh."
   use_gmosh=0
+fi
+
+# `kitten ssh` talks to the local kitty through the terminal, so it needs to
+# run in a kitty window.
+if [[ ${use_kitten} -eq 1 ]]; then
+  if ! command -v kitten &>/dev/null; then
+    log::warn "kitten not found in PATH, falling back to ssh."
+    use_kitten=0
+  elif [[ -z "${KITTY_WINDOW_ID:-}" ]]; then
+    log::warn "--kitten needs a kitty window (KITTY_WINDOW_ID is unset), falling back to ssh."
+    use_kitten=0
+  fi
+fi
+ssh_cmd=(ssh)
+if [[ ${use_kitten} -eq 1 ]]; then
+  ssh_cmd=(kitten ssh)
 fi
 
 #######################################
@@ -392,14 +418,14 @@ while true; do
         if [[ "${USE_GCERT_GATE:-0}" == "1" ]] || [[ "${target_host}" =~ (gcloud|\.corp\.google\.com|\.c\.googlers\.com) ]]; then
             wait_for_valid_credentials
         fi
-        log::info "[$(date +%H:%M:%S)] Attempting to connect via ssh..."
+        log::info "[$(date +%H:%M:%S)] Attempting to connect via ${ssh_cmd[*]}..."
         # -o ConnectTimeout=5 prevents the script from hanging if the network is still waking up
         if [[ -n "${remote_sh_cmd}" ]]; then
-            ssh -o ConnectTimeout=5 ${ssh_flags[@]+"${ssh_flags[@]}"} "${target_host}" "${remote_sh_cmd}"
+            "${ssh_cmd[@]}" -o ConnectTimeout=5 ${ssh_flags[@]+"${ssh_flags[@]}"} "${target_host}" "${remote_sh_cmd}"
         elif [[ ${#positional_cmd_args[@]} -gt 0 ]]; then
-            ssh -o ConnectTimeout=5 ${ssh_flags[@]+"${ssh_flags[@]}"} "${target_host}" "${positional_cmd_args[@]}"
+            "${ssh_cmd[@]}" -o ConnectTimeout=5 ${ssh_flags[@]+"${ssh_flags[@]}"} "${target_host}" "${positional_cmd_args[@]}"
         else
-            ssh -o ConnectTimeout=5 ${ssh_flags[@]+"${ssh_flags[@]}"} "${target_host}"
+            "${ssh_cmd[@]}" -o ConnectTimeout=5 ${ssh_flags[@]+"${ssh_flags[@]}"} "${target_host}"
         fi
         exit_code=$?
     fi
