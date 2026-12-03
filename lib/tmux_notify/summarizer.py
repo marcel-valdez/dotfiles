@@ -62,8 +62,18 @@ SummarizerRunner = Callable[[list[str], str, float], Any]
 _RESPONSE_SCHEMA_JSON = json.dumps(
     {
         "type": "object",
-        "properties": {"summary": {"type": "string"}},
-        "required": ["summary"],
+        "properties": {
+            "notification_summary": {
+                "type": "string",
+                "description": (
+                    "The actual domain-anchored status summary text to display "
+                    "to the developer (e.g. 'ASRF transpiler: passed 42 tests, "
+                    "ready for review.'). Never write meta-commentary such as "
+                    "'Summary generated'."
+                ),
+            }
+        },
+        "required": ["notification_summary"],
         "additionalProperties": False,
     },
     separators=(",", ":"),
@@ -76,7 +86,13 @@ _LEADING_META_RE = re.compile(
     r"^(?:the\s+(?:agent|assistant|user)\s+(?:has\s+)?|"
     r"assistant\s+(?:has\s+)?|"
     r"in\s+this\s+(?:session|conversation),?\s*|"
+    r"generated\s+(?:status\s+)?summary\s*:\s*|"
     r"summary\s*:\s*)",
+    re.IGNORECASE,
+)
+_META_COMMENTARY_RE = re.compile(
+    r"^(?:(?:successfully\s+)?generated\s+(?:the\s+)?(?:concise\s+|required\s+)?(?:developer\s+|notification\s+|status\s+)*summary|"
+    r"summary\s+(?:was\s+)?generated\b)",
     re.IGNORECASE,
 )
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\[])")
@@ -302,8 +318,12 @@ def build_summarizer_prompt(
         "5. PLAIN TEXT ONLY: No markdown, bold, backticks, bullets, emoji, or em dashes.\n"
         "6. GROUNDED ONLY: State only facts present in <conversation_context>; if the "
         "agent asks for approval, input, or a human step (e.g. sudo or submit), state "
-        "that concrete action clearly.\n\n"
-        "Return ONLY valid JSON: {\"summary\": \"<text>\"}\n\n"
+        "that concrete action clearly.\n"
+        "7. NO META-COMMENTARY: Put the actual developer-facing summary text directly "
+        "in notification_summary. Never write meta-text like 'Summary generated' or "
+        "'Generated summary JSON'.\n\n"
+        "Output raw JSON only (no markdown code fences): "
+        '{"notification_summary": "<text>"}\n\n'
         f"<conversation_context>\n{safe_context}\n</conversation_context>\n\n"
         f"{_POSTAMBLE}\n"
     )
@@ -368,15 +388,18 @@ def _extract_summary_value(payload: object) -> str | None:
     if _is_failed_cli_envelope(payload) or payload.get("is_error") is True:
         return None
 
-    raw_summary = payload.get("summary")
-    if isinstance(raw_summary, str) and raw_summary.strip():
-        return raw_summary.strip()
-
+    # Prefer structured_output first so top-level CLI metadata fields never
+    # shadow the schema-validated model payload.
     structured = payload.get("structured_output")
     if structured is not None:
         found = _extract_summary_value(structured)
         if found is not None:
             return found
+
+    for field in ("notification_summary", "summary"):
+        raw_val = payload.get(field)
+        if isinstance(raw_val, str) and raw_val.strip():
+            return raw_val.strip()
 
     for key in ("response", "result", "output", "text"):
         if key in payload and payload[key] is not None:
@@ -450,7 +473,7 @@ def parse_and_validate_summary(
     cleaned = _EM_DASH_RE.sub(": ", cleaned)
     cleaned = _LEADING_META_RE.sub("", cleaned).strip()
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    if not cleaned:
+    if not cleaned or _META_COMMENTARY_RE.match(cleaned):
         return ""
 
     # Enforce sentence limit for single-sentence and paragraph styles.

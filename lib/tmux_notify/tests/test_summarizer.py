@@ -71,7 +71,7 @@ def test_build_summarizer_argv_enforces_isolated_env_and_json_schema() -> None:
     assert argv[argv.index("--output-format") + 1] == "json"
     assert "--json-schema" in argv
     schema = json.loads(argv[argv.index("--json-schema") + 1])
-    assert schema["required"] == ["summary"]
+    assert schema["required"] == ["notification_summary"]
     assert argv[argv.index("--model") + 1] == "gemini-4.0-flash-lite"
     assert "--print=hello" in argv
 
@@ -256,3 +256,38 @@ def test_parse_and_validate_summary_preserves_snake_case_and_enforces_word_cap()
     )
     assert len(clipped.split()) <= SUMMARY_STYLE_SPECS[SummaryStyle.SHORT].max_words
     assert len(clipped) <= max_chars_for_style(SummaryStyle.SHORT)
+
+
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0005
+def test_summarizer_uses_notification_summary_schema_and_rejects_meta_commentary() -> None:
+    cfg = SummarizerConfig(enabled=True, cli_bin="/usr/bin/fake-cli", model="flash-lite")
+    argv = build_summarizer_argv(cfg, "hello", model_override="gemini-3.5-flash-lite")
+    schema = json.loads(argv[argv.index("--json-schema") + 1])
+    assert schema["required"] == ["notification_summary"]
+    assert "notification_summary" in schema["properties"]
+
+    # Extracts notification_summary from structured_output cleanly.
+    ok_stdout = json.dumps(
+        {
+            "status": "SUCCESS",
+            "structured_output": {
+                "notification_summary": "App offboarding: fixed canary tests, ready for review."
+            },
+        }
+    )
+    assert (
+        parse_and_validate_summary(ok_stdout, SummaryStyle.SHORT)
+        == "App offboarding: fixed canary tests, ready for review."
+    )
+
+    # Rejects Turn-2 CLI meta-commentary instead of showing garbage to the user.
+    for meta in (
+        "Summary generated successfully as requested.",
+        "Generated the developer notification summary JSON.",
+        "Generated summary JSON successfully.",
+        "Successfully generated the concise developer notification status summary in JSON format.",
+    ):
+        bad_stdout = json.dumps(
+            {"status": "SUCCESS", "structured_output": {"notification_summary": meta}}
+        )
+        assert parse_and_validate_summary(bad_stdout, SummaryStyle.SHORT) == ""
