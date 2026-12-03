@@ -2,14 +2,24 @@ import os
 import time
 import threading
 from kitty.boss import get_boss
-from kitty.fast_data_types import add_timer
+from kitty.fast_data_types import add_timer, get_options
 from kitty.tab_bar import DrawData, ExtraData, TabBarData, draw_title, Screen, as_rgb
 
 # Powerline symbols
 SEPARATOR = ""
-THEME_BG = as_rgb(0x212734)
 REFRESH_TIME = 2.0
 timer_id = None
+
+def _get_theme_bg(draw_data: DrawData) -> int:
+    """Returns the current tab bar background color as a packed kitty RGB int."""
+    # DrawData.default_bg tracks tab_bar_background or background and updates on live theme switches.
+    color = getattr(draw_data, "default_bg", None)
+    if color is None:
+        opts = get_options()
+        color = getattr(opts, "tab_bar_background", None)
+        if color is None:
+            color = opts.background
+    return as_rgb(int(color) & 0xFFFFFF)
 
 def get_cpu_temp():
     """Returns CPU temperature in Celsius on Linux, or None when unavailable (e.g. macOS)."""
@@ -50,32 +60,34 @@ def draw_tab(
     global timer_id
     if timer_id is None:
         timer_id = add_timer(_redraw_tab_bar, REFRESH_TIME, True)
+    theme_bg = _get_theme_bg(draw_data)
+
     # 1. set colors based on active/inactive state
     if tab.is_active:
         bg = as_rgb(0x555555) # dark gray for active
         fg = as_rgb(0xffffff) # white text
-        next_bg = THEME_BG # black (the bar background)
+        next_bg = theme_bg
     else:
         bg = as_rgb(0x333333) # simpler gray for inactive
         fg = as_rgb(0xaaaaaa) # dimmer text
-        next_bg = THEME_BG
+        next_bg = theme_bg
 
     # 2. draw the tab content
     screen.cursor.bg = bg
-    screen.cursor.fg = THEME_BG
+    screen.cursor.fg = theme_bg
     screen.draw(SEPARATOR)
     screen.cursor.bg = bg
     screen.cursor.fg = fg
     screen.draw(f" {tab.title} ")
 
     # 3. draw powerline separator
-    # foreground = current tab bg, background = bar bg (black)
+    # foreground = current tab bg, background = bar background
     screen.cursor.fg = bg
     screen.cursor.bg = next_bg
     screen.draw(SEPARATOR)
 
     # reset for spacing
-    screen.cursor.bg = THEME_BG
+    screen.cursor.bg = theme_bg
     screen.draw(" ")
 
     end_x = screen.cursor.x
@@ -89,7 +101,7 @@ def draw_tab(
 
             screen.cursor.x = target_x
             screen.cursor.fg = as_rgb(get_temp_color(temp))
-            screen.cursor.bg = THEME_BG
+            screen.cursor.bg = theme_bg
             screen.draw(temp_text)
             end_x = screen.cursor.x
 
