@@ -999,3 +999,34 @@ async def test_notify_read_arrival_reloads_silently_without_jumping_selection(
         assert app.pending_jump_to_latest is False
         assert any(item.id == n_read.id for item in app.queue)
         assert tmux.badge_calls[-1] == 0
+
+
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0005
+@pytest.mark.asyncio
+async def test_summary_banner_renders_when_present_and_hides_when_empty(
+    tmp_path: Path,
+) -> None:
+    from textual.widgets import Static
+
+    cfg = _make_cfg(tmp_path)
+    store = _make_store(cfg)
+    tmux = StubTmuxController(cfg)
+    base = time.time()
+
+    store.insert("Plain", "Raw body without summary", now=base - 200.0)
+    store.insert(
+        "Jetski Run Completed",
+        "Workspace [ws]: done in 84s",
+        summary="Notification filter: passed 251 tests, ready to commit.",
+        now=base - 100.0,
+    )
+
+    app = NotificationViewerApp(store, cfg, tmux, "/bin/tmux-notify")
+    async with app.run_test(size=(80, 14)) as pilot:
+        banner = app.query_one("#summary_banner", Static)
+        assert banner.display is True
+        assert "Notification filter: passed 251 tests" in str(banner.render())
+
+        # Rotate to notification without summary -> banner hides cleanly.
+        await pilot.press("ctrl+n")
+        assert banner.display is False

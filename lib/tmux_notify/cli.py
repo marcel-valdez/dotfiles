@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import json
 import os
@@ -10,6 +11,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import threading
 
 from tmux_notify._compat import DATACLASS_SLOTS
 from tmux_notify.classifier import (
@@ -29,10 +31,11 @@ from tmux_notify.classifier import (
 )
 from tmux_notify.config import load_config, normalize_tags
 from tmux_notify.store import NotificationStore
+from tmux_notify.summarizer import summarize_with_flash_lite
 from tmux_notify.tmux_ctl import PaneOrigin, TmuxController
 from tmux_notify.transcript import (
     is_valid_conversation_id,
-    load_recent_conversation_context,
+    load_conversation_context,
 )
 
 _DEFAULT_PREVIEW_COLS = 80
@@ -414,6 +417,7 @@ def _emit_decision_json(
     tags: tuple[str, ...],
     source_pane: str | None,
     source_session: str | None,
+    summary: str = "",
 ) -> None:
     payload = {
         "classification": decision.classification,
@@ -424,6 +428,7 @@ def _emit_decision_json(
         "decided_by": decision.decided_by,
         "source_pane": source_pane,
         "source_session": source_session,
+        "summary": summary,
     }
     sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
 
@@ -556,15 +561,23 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
     )
+    has_conv_context = bool(
+        parsed.conversation_id
+        or parsed.root_conversation_id
+        or parsed.transcript_path
+        or parsed.context_file
+    )
+    summarizer_may_run = cfg.summarizer.enabled and has_conv_context
     classifier_may_run = cfg.classifier.enabled and "urgent" not in parsed.tags
-    needs_origin = (bool(cfg.rules) and rules_need_origin(cfg.rules)) or classifier_may_run
+    llm_may_run = classifier_may_run or summarizer_may_run
+    needs_origin = (bool(cfg.rules) and rules_need_origin(cfg.rules)) or llm_may_run
     if origin is None and needs_origin:
         needs_session = (
-            rules_need_session(cfg.rules) or classifier_may_run
+            rules_need_session(cfg.rules) or llm_may_run
         ) and source_session is None
-        needs_window = rules_need_window(cfg.rules) or classifier_may_run
+        needs_window = rules_need_window(cfg.rules) or llm_may_run
         needs_pane = (
-            rules_need_pane(cfg.rules) or classifier_may_run
+            rules_need_pane(cfg.rules) or llm_may_run
         ) and pane_hint is None
         if needs_session or needs_window or needs_pane:
             resolved = tmux_ctl.get_pane_origin(
@@ -586,48 +599,114 @@ def main(argv: list[str] | None = None) -> int:
         conversation_id=parsed.conversation_id,
     )
 
-    # Evaluate Stage 1 rules and explicit urgent marker before reading any transcript file.
+    def _load_enriched_context() -> tuple[NotificationContext, str | None]:
+        max_ctx_chars = max(
+            cfg.classifier.transcript_max_chars, cfg.summarizer.max_input_chars
+        )
+        final_text = _read_context_file(parsed.context_file, max_ctx_chars)
+        conv_ctx = load_conversation_context(
+            transcript_path=parsed.transcript_path,
+            conversation_id=parsed.conversation_id or parsed.root_conversation_id,
+            path_templates=cfg.classifier.transcript_path_templates,
+            final_output_text=final_text,
+            tail_bytes=cfg.classifier.transcript_tail_bytes,
+            max_messages=cfg.classifier.transcript_max_messages,
+            max_chars=max_ctx_chars,
+        )
+        enriched = NotificationContext(
+            title=base_ctx.title,
+            message=base_ctx.message,
+            source_pane=base_ctx.source_pane,
+            source_session=base_ctx.source_session,
+            source_window_id=base_ctx.source_window_id,
+            source_window_name=base_ctx.source_window_name,
+            conversation_id=base_ctx.conversation_id,
+            transcript_excerpt=conv_ctx.recent_excerpt,
+        )
+        return enriched, conv_ctx.latest_user_request
+
+    # Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0005
+    # Evaluate Stage 1 deterministic rules before reading any transcript file.
+    summary = ""
     decision = evaluate_rules(base_ctx, cfg.rules)
-    if decision is None:
-        if "urgent" in parsed.tags:
-            decision = IngestionDecision(
-                archived=False,
-                is_read=False,
-                tags=(),
-                decided_by="explicit_tag",
-                classification=TIER_NOTIFY_URGENT,
+    if decision is not None:
+        # Stage 1 archive skips summarizer completely; keep/urgent/read with
+        # conversation context may still generate a solo glanceable summary.
+        if not decision.archived and summarizer_may_run:
+            enriched_ctx, latest_req = _load_enriched_context()
+            summary = summarize_with_flash_lite(
+                enriched_ctx,
+                cfg.summarizer,
+                latest_user_request=latest_req,
             )
-        elif cfg.classifier.enabled:
-            final_text = _read_context_file(
-                parsed.context_file, cfg.classifier.transcript_max_chars
+    elif "urgent" in parsed.tags:
+        decision = IngestionDecision(
+            archived=False,
+            is_read=False,
+            tags=(),
+            decided_by="explicit_tag",
+            classification=TIER_NOTIFY_URGENT,
+        )
+        if summarizer_may_run:
+            enriched_ctx, latest_req = _load_enriched_context()
+            summary = summarize_with_flash_lite(
+                enriched_ctx,
+                cfg.summarizer,
+                latest_user_request=latest_req,
             )
-            transcript_excerpt = load_recent_conversation_context(
-                transcript_path=parsed.transcript_path,
-                conversation_id=parsed.conversation_id,
-                path_templates=cfg.classifier.transcript_path_templates,
-                final_output_text=final_text,
-                tail_bytes=cfg.classifier.transcript_tail_bytes,
-                max_messages=cfg.classifier.transcript_max_messages,
-                max_chars=cfg.classifier.transcript_max_chars,
-            )
-            enriched_ctx = NotificationContext(
-                title=base_ctx.title,
-                message=base_ctx.message,
-                source_pane=base_ctx.source_pane,
-                source_session=base_ctx.source_session,
-                source_window_id=base_ctx.source_window_id,
-                source_window_name=base_ctx.source_window_name,
-                conversation_id=base_ctx.conversation_id,
-                transcript_excerpt=transcript_excerpt,
-            )
-            decision = classify_with_flash_lite(enriched_ctx, cfg.classifier)
-        else:
-            decision = IngestionDecision(
-                archived=False,
-                is_read=False,
-                tags=(),
-                decided_by="default",
-                classification=TIER_NOTIFY_NORMAL,
+    elif cfg.classifier.enabled and summarizer_may_run:
+        # Run Stage 2 classifier and overview summarizer concurrently sharing
+        # one bounded EOF-tail transcript read. Cancel summarizer immediately
+        # when classification resolves to SILENT_ARCHIVE or endpoint fallback.
+        enriched_ctx, latest_req = _load_enriched_context()
+        cancel_event = threading.Event()
+        executor = ThreadPoolExecutor(max_workers=2)
+        cls_future = executor.submit(
+            classify_with_flash_lite, enriched_ctx, cfg.classifier
+        )
+        sum_future = executor.submit(
+            summarize_with_flash_lite,
+            enriched_ctx,
+            cfg.summarizer,
+            latest_user_request=latest_req,
+            cancel_event=cancel_event,
+        )
+        try:
+            decision = cls_future.result()
+            if decision.archived or decision.classification == TIER_SILENT_ARCHIVE:
+                cancel_event.set()
+                summary = ""
+            elif decision.decided_by == "fallback" and not sum_future.done():
+                cancel_event.set()
+                summary = ""
+            else:
+                try:
+                    summary = sum_future.result(
+                        timeout=max(0.5, cfg.summarizer.timeout_secs + 1.0)
+                    )
+                except Exception:
+                    cancel_event.set()
+                    summary = ""
+        finally:
+            cancel_event.set()
+            executor.shutdown(wait=False, cancel_futures=True)
+    elif cfg.classifier.enabled:
+        enriched_ctx, _ = _load_enriched_context()
+        decision = classify_with_flash_lite(enriched_ctx, cfg.classifier)
+    else:
+        decision = IngestionDecision(
+            archived=False,
+            is_read=False,
+            tags=(),
+            decided_by="default",
+            classification=TIER_NOTIFY_NORMAL,
+        )
+        if summarizer_may_run:
+            enriched_ctx, latest_req = _load_enriched_context()
+            summary = summarize_with_flash_lite(
+                enriched_ctx,
+                cfg.summarizer,
+                latest_user_request=latest_req,
             )
 
     tier = validate_delivery_tier(decision.classification)
@@ -652,6 +731,7 @@ def main(argv: list[str] | None = None) -> int:
         is_read=decision.is_read,
         is_archived=decision.archived,
         tags=merged_tags,
+        summary=summary,
     )
     if tier == TIER_SILENT_ARCHIVE or decision.archived:
         if parsed.emit_decision:
@@ -660,6 +740,7 @@ def main(argv: list[str] | None = None) -> int:
                 tags=merged_tags,
                 source_pane=effective_pane,
                 source_session=effective_session,
+                summary=summary,
             )
         return 0
 
@@ -673,6 +754,7 @@ def main(argv: list[str] | None = None) -> int:
                 tags=merged_tags,
                 source_pane=effective_pane,
                 source_session=effective_session,
+                summary=summary,
             )
         return 0
 
@@ -684,6 +766,7 @@ def main(argv: list[str] | None = None) -> int:
             tags=merged_tags,
             source_pane=effective_pane,
             source_session=effective_session,
+            summary=summary,
         )
     return 0
 

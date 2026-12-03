@@ -24,6 +24,7 @@ _SANITIZE_RE = re.compile(
 )
 
 _WHITESPACE_RE = re.compile(r"\s+")
+_SGR_RE = re.compile(r"\x1b\[[0-9;:]*m")
 
 
 def sanitize_text(raw: str) -> str:
@@ -35,3 +36,20 @@ def sanitize_text(raw: str) -> str:
 def sanitize_title(raw: str) -> str:
     """Sanitize a notification title and collapse all whitespace to single spaces."""
     return _WHITESPACE_RE.sub(" ", sanitize_text(raw)).strip()
+
+
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0005
+def sanitize_plain_text(raw: str) -> str:
+    """Strip all terminal escape sequences (including SGR) and collapse whitespace.
+
+    Args:
+        raw: Untrusted single- or multi-line plain-text string.
+
+    Returns:
+        Clean single-space-normalized plain text without ANSI escapes.
+
+    Usage Example:
+        >>> sanitize_plain_text("Filter: done.\\x1b[31m\\n")
+        'Filter: done.'
+    """
+    return _WHITESPACE_RE.sub(" ", _SGR_RE.sub("", sanitize_text(raw))).strip()

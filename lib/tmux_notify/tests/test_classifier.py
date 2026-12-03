@@ -460,6 +460,7 @@ def test_stage2_real_subprocess_timeout_terminates_process_group_and_fails_soft(
     cfg = ClassifierConfig(
         enabled=True,
         cli_bin=str(slow_script),
+        model="test-flash",
         timeout_secs=0.25,
     )
     t0 = time.monotonic()

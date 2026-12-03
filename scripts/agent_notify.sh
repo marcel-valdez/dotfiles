@@ -86,11 +86,13 @@ CONV_ID="${AGENT_NOTIFY_CONVERSATION_ID:-${ANTIGRAVITY_CONVERSATION_ID:-}}"
 
 # Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0003
 # Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0004
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0005
 # Run classification + external fan-out in one detached background pipeline so
 # callers never block while suppressed tiers stay silent across all channels.
 (
   _has_tmux_notify=0
   _external_allowed="true"
+  _receiver_summary=""
   if run type tmux-notify &>/dev/null; then
     _tn_args=(--emit-decision)
     [[ -n "${TMUX_PANE_ID}" ]] && _tn_args+=(--select-pane "${TMUX_PANE_ID}")
@@ -110,6 +112,7 @@ CONV_ID="${AGENT_NOTIFY_CONVERSATION_ID:-${ANTIGRAVITY_CONVERSATION_ID:-}}"
             _external_allowed="false"
           fi
         fi
+        _receiver_summary="$(printf '%s\n' "${_decision_json}" | jq -r '.summary // empty' 2>/dev/null || echo "")"
       else
         case "${_decision_json}" in
           *'"external_allowed":false'*|*'"SILENT_ARCHIVE"'*|*'"NOTIFY_READ"'*)
@@ -124,28 +127,35 @@ CONV_ID="${AGENT_NOTIFY_CONVERSATION_ID:-${ANTIGRAVITY_CONVERSATION_ID:-}}"
     exit 0
   fi
 
+  _outbound_body="${BODY}"
+  _outbound_full_msg="${FULL_MSG}"
+  if [[ -n "${_receiver_summary}" ]]; then
+    _outbound_body="${_receiver_summary}"$'\n\n'"${BODY}"
+    _outbound_full_msg=$'\n'"${TITLE}"$'\n'"${_outbound_body}"
+  fi
+
   # 1. Send push notification via external resolver if available
   if [[ -r "${HOME}/.googlerc.d/lib/knock_resolver.sh" ]]; then
     source "${HOME}/.googlerc.d/lib/knock_resolver.sh"
     if knock::source &>/dev/null; then
       log::debug "knock sourced (${KNOCK_RELEASE_DIR:-})"
-      KNOCK_SKIP_TMUX_NOTIFY="${_has_tmux_notify}" dispatch knock "${FULL_MSG}"
+      KNOCK_SKIP_TMUX_NOTIFY="${_has_tmux_notify}" dispatch knock "${_outbound_full_msg}"
     fi
   fi
 
   # 2. Send desktop notification if on macOS or local X11 display is available
   if declare -F os::is_macos >/dev/null 2>&1 && os::is_macos; then
-    dispatch os::notify "${TITLE}" "${BODY}"
+    dispatch os::notify "${TITLE}" "${_outbound_body}"
   elif [[ -n "${DISPLAY:-}" ]]; then
     if declare -F os::notify >/dev/null 2>&1; then
-      dispatch os::notify "${TITLE}" "${BODY}"
+      dispatch os::notify "${TITLE}" "${_outbound_body}"
     elif run type notify-send &>/dev/null; then
-      dispatch notify-send "${TITLE}" "${BODY}"
+      dispatch notify-send "${TITLE}" "${_outbound_body}"
     fi
   fi
 
   # 3. Send OSC 99 terminal notification (Kitty, etc.) if enabled
   if [[ "${JETSKI_ENABLE_OSC99:-true}" == "true" ]]; then
-    dispatch "${HOME}/scripts/osc99_notify.sh" "${TITLE}" "${BODY}"
+    dispatch "${HOME}/scripts/osc99_notify.sh" "${TITLE}" "${_outbound_body}"
   fi
 ) </dev/null >/dev/null 2>&1 & disown

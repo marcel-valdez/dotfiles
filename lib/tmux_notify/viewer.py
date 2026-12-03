@@ -464,6 +464,14 @@ class NotificationViewerApp(App[None]):
     #header.urgent {
         background: $error 35%;
     }
+    #summary_banner {
+        height: auto;
+        padding: 0 1;
+        background: $primary 18%;
+        color: $text;
+        text-style: bold;
+        display: none;
+    }
     #body_scroll {
         height: 1fr;
         overflow-y: auto;
@@ -561,6 +569,7 @@ class NotificationViewerApp(App[None]):
 
     def compose(self) -> ComposeResult:
         yield Static("", id="header")
+        yield Static("", id="summary_banner")
         with VerticalScroll(id="body_scroll"):
             yield Static("", id="body_content")
         yield HelpOverlay(id="help_overlay")
@@ -780,6 +789,15 @@ class NotificationViewerApp(App[None]):
             self._rendered_message = notif.message
             self.query_one("#body_content", Static).update(self._current_renderable)
 
+        # Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0005
+        banner = self.query_one("#summary_banner", Static)
+        if notif.summary and not self.help_open:
+            banner.update(Text(notif.summary))
+            banner.display = True
+        else:
+            banner.update("")
+            banner.display = False
+
         if scroll_top:
             self.query_one("#body_scroll", VerticalScroll).scroll_home(animate=False)
 
@@ -833,7 +851,18 @@ class NotificationViewerApp(App[None]):
             return
 
         notice_rows = 1 if self.query_one("#notice", Static).display else 0
-        avail_h = max(1, height - 2 - notice_rows)
+        banner = self.query_one("#summary_banner", Static)
+        banner_rows = 0
+        if banner.display:
+            _, current_notif = self._current_notification()
+            if current_notif is not None and current_notif.summary:
+                banner_lines = self._console.render_lines(
+                    Text(current_notif.summary),
+                    self._console.options.update_width(max(1, width - 2)),
+                    pad=False,
+                )
+                banner_rows = max(1, len(banner_lines))
+        avail_h = max(1, height - 2 - notice_rows - banner_rows)
         fit_w = max(1, width)
         lines = self._console.render_lines(
             self._current_renderable,
@@ -872,6 +901,7 @@ class NotificationViewerApp(App[None]):
     def _open_help(self) -> None:
         self._clear_notice()
         self.help_open = True
+        self.query_one("#summary_banner", Static).display = False
         self.query_one("#body_scroll", VerticalScroll).display = False
         self.query_one("#overflow_cue", Static).display = False
         overlay = self.query_one("#help_overlay", HelpOverlay)
@@ -881,6 +911,13 @@ class NotificationViewerApp(App[None]):
     def _close_help(self) -> None:
         self.help_open = False
         self.query_one("#help_overlay", HelpOverlay).display = False
+        _, notif = self._current_notification()
+        banner = self.query_one("#summary_banner", Static)
+        if notif is not None and notif.summary:
+            banner.update(Text(notif.summary))
+            banner.display = True
+        else:
+            banner.display = False
         self.query_one("#body_scroll", VerticalScroll).display = True
         width, height = self._viewport_size()
         self._refresh_overflow_cue(width=width, height=height)

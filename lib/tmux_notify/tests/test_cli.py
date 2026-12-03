@@ -414,6 +414,7 @@ def test_cli_stage2_classifier_integration_and_tag_validation_errors(
         "[classifier]\n"
         "enabled = true\n"
         f'cli_bin = "{fake_cli}"\n'
+        'model = "test-flash"\n'
         "timeout_secs = 3.0\n",
         encoding="utf-8",
     )
@@ -563,6 +564,7 @@ def test_cli_four_tier_delivery_emit_decision_and_router_invariants(
         "[classifier]\n"
         "enabled = true\n"
         f'cli_bin = "{fake_cli}"\n'
+        'model = "test-flash"\n'
         "timeout_secs = 3.0\n",
         encoding="utf-8",
     )
@@ -796,3 +798,275 @@ def test_stage1_keep_rule_with_explicit_urgent_tag_reconciles_to_notify_urgent(
     assert rows[0].is_urgent is True
     assert rows[0].is_read is False
     assert rows[0].is_archived is False
+
+
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0005
+# Verifies: docs/openspec/specs/agent-notification-filter/spec.md#req-0005 NotificationSummarizer.summarize/provides[1]@f29bb873 positive
+# Verifies: docs/openspec/specs/agent-notification-filter/spec.md#req-0005 NotificationSummarizer.summarize/provides[2]@e60b22ab positive
+def test_summarizer_skips_when_no_conversation_context_or_stage1_archived(
+    monkeypatch, tmp_path: Path, capsys
+) -> None:
+    db_path = tmp_path / "notifications.db"
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        "[[rules]]\n"
+        'name = "arch-gtd"\n'
+        'prefix = "gtd-inbox"\n'
+        'action = "archive"\n'
+        "\n"
+        "[classifier]\n"
+        "enabled = false\n"
+        "\n"
+        "[summarizer]\n"
+        "enabled = true\n"
+        'style = "SHORT"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TMUX_NOTIFY_DB", str(db_path))
+    monkeypatch.setenv("TMUX_NOTIFY_CONFIG", str(cfg_path))
+    monkeypatch.setenv("TMUX_PANE", "%10")
+    monkeypatch.setattr("tmux_notify.cli.TmuxController", lambda cfg: MagicMock())
+
+    sum_calls = 0
+
+    def _spy_summarizer(*_a, **_kw):
+        nonlocal sum_calls
+        sum_calls += 1
+        return "Should not be called."
+
+    monkeypatch.setattr("tmux_notify.cli.summarize_with_flash_lite", _spy_summarizer)
+
+    # 1. No conversation/transcript/context_file -> summarizer MUST NOT run.
+    assert main(["--emit-decision", "--", "Cron", "gcert expires soon"]) == 0
+    out1 = json.loads(capsys.readouterr().out.strip())
+    assert out1["summary"] == ""
+    assert sum_calls == 0
+
+    # 2. Stage 1 archive rule even with conversation_id -> summarizer MUST NOT run.
+    assert (
+        main(
+            [
+                "--conversation-id",
+                "11111111-2222-3333-4444-555555555555",
+                "--emit-decision",
+                "--",
+                "gtd-inbox",
+                "Synced",
+            ]
+        )
+        == 0
+    )
+    out2 = json.loads(capsys.readouterr().out.strip())
+    assert out2["archived"] is True
+    assert out2["summary"] == ""
+    assert sum_calls == 0
+
+
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0005
+def test_parallel_classifier_and_summarizer_overlap_and_emit_summary(
+    monkeypatch, tmp_path: Path, capsys
+) -> None:
+    import threading
+    import time as _time
+    from tmux_notify.classifier import IngestionDecision, TIER_NOTIFY_NORMAL
+
+    db_path = tmp_path / "notifications.db"
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        "[classifier]\n"
+        "enabled = true\n"
+        "\n"
+        "[summarizer]\n"
+        "enabled = true\n"
+        'style = "SHORT"\n',
+        encoding="utf-8",
+    )
+    ctx_file = tmp_path / "final.txt"
+    ctx_file.write_text("Finished notification filter and passed 251 tests.", encoding="utf-8")
+
+    monkeypatch.setenv("TMUX_NOTIFY_DB", str(db_path))
+    monkeypatch.setenv("TMUX_NOTIFY_CONFIG", str(cfg_path))
+    monkeypatch.setenv("TMUX_PANE", "%10")
+    monkeypatch.setattr("tmux_notify.cli.TmuxController", lambda cfg: MagicMock())
+
+    barrier = threading.Barrier(2, timeout=2.0)
+
+    def _fake_cls(ctx, cfg):
+        barrier.wait()
+        return IngestionDecision(
+            archived=False,
+            is_read=False,
+            tags=(),
+            decided_by="classifier",
+            classification=TIER_NOTIFY_NORMAL,
+        )
+
+    def _fake_sum(ctx, cfg, *, latest_user_request=None, cancel_event=None):
+        barrier.wait()
+        return "Notification filter: passed 251 tests, ready to commit."
+
+    monkeypatch.setattr("tmux_notify.cli.classify_with_flash_lite", _fake_cls)
+    monkeypatch.setattr("tmux_notify.cli.summarize_with_flash_lite", _fake_sum)
+
+    started = _time.monotonic()
+    assert (
+        main(
+            [
+                "--conversation-id",
+                "11111111-2222-3333-4444-555555555555",
+                "--context-file",
+                str(ctx_file),
+                "--emit-decision",
+                "--",
+                "Jetski Run Completed",
+                "Done in 84s",
+            ]
+        )
+        == 0
+    )
+    assert (_time.monotonic() - started) < 2.0
+    out = json.loads(capsys.readouterr().out.strip())
+    assert out["classification"] == "NOTIFY_NORMAL"
+    assert out["summary"] == "Notification filter: passed 251 tests, ready to commit."
+
+    store = NotificationStore(db_path, load_config().retention)
+    rows = store.list_all()
+    assert len(rows) == 1
+    assert rows[0].summary == "Notification filter: passed 251 tests, ready to commit."
+
+
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0005
+def test_silent_archive_cancels_summarizer_without_waiting_and_urgent_runs_solo(
+    monkeypatch, tmp_path: Path, capsys
+) -> None:
+    import time as _time
+    from tmux_notify.classifier import IngestionDecision, TIER_SILENT_ARCHIVE
+
+    db_path = tmp_path / "notifications.db"
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        "[classifier]\n"
+        "enabled = true\n"
+        "\n"
+        "[summarizer]\n"
+        "enabled = true\n"
+        'style = "SHORT"\n',
+        encoding="utf-8",
+    )
+    ctx_file = tmp_path / "ctx.txt"
+    ctx_file.write_text("Waiting on presubmit.", encoding="utf-8")
+
+    monkeypatch.setenv("TMUX_NOTIFY_DB", str(db_path))
+    monkeypatch.setenv("TMUX_NOTIFY_CONFIG", str(cfg_path))
+    monkeypatch.setenv("TMUX_PANE", "%10")
+    monkeypatch.setattr("tmux_notify.cli.TmuxController", lambda cfg: MagicMock())
+
+    cancel_observed = False
+
+    def _fast_archive(ctx, cfg):
+        return IngestionDecision(
+            archived=True,
+            is_read=False,
+            tags=(),
+            decided_by="classifier",
+            classification=TIER_SILENT_ARCHIVE,
+        )
+
+    def _slow_sum(ctx, cfg, *, latest_user_request=None, cancel_event=None):
+        nonlocal cancel_observed
+        if cancel_event is not None and cancel_event.wait(timeout=3.0):
+            cancel_observed = True
+            return ""
+        return "Should have been cancelled."
+
+    monkeypatch.setattr("tmux_notify.cli.classify_with_flash_lite", _fast_archive)
+    monkeypatch.setattr("tmux_notify.cli.summarize_with_flash_lite", _slow_sum)
+
+    started = _time.monotonic()
+    assert (
+        main(
+            [
+                "--conversation-id",
+                "11111111-2222-3333-4444-555555555555",
+                "--context-file",
+                str(ctx_file),
+                "--emit-decision",
+                "--",
+                "Jetski Run Completed",
+                "Waiting on S10",
+            ]
+        )
+        == 0
+    )
+    assert (_time.monotonic() - started) < 1.5
+    out_arch = json.loads(capsys.readouterr().out.strip())
+    assert out_arch["archived"] is True
+    assert out_arch["summary"] == ""
+    assert cancel_observed is True
+
+    # Solo summarizer on --tag urgent with conversation context.
+    monkeypatch.setattr(
+        "tmux_notify.cli.summarize_with_flash_lite",
+        lambda *_a, **_kw: "ASRF transpiler: needs approval to submit CL.",
+    )
+    assert (
+        main(
+            [
+                "--tag",
+                "urgent",
+                "--conversation-id",
+                "11111111-2222-3333-4444-555555555555",
+                "--context-file",
+                str(ctx_file),
+                "--emit-decision",
+                "--",
+                "Jetski Approval Required",
+                "Permission: hg submit",
+            ]
+        )
+        == 0
+    )
+    out_urg = json.loads(capsys.readouterr().out.strip())
+    assert out_urg["classification"] == "NOTIFY_URGENT"
+    assert out_urg["summary"] == "ASRF transpiler: needs approval to submit CL."
+
+
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0005
+def test_unreachable_llm_binary_degrades_to_deterministic_only(
+    monkeypatch, tmp_path: Path, capsys
+) -> None:
+    db_path = tmp_path / "notifications.db"
+    cfg_path = tmp_path / "config.toml"
+    missing_cli = str(tmp_path / "missing_llm_cli")
+    cfg_path.write_text(
+        "[classifier]\n"
+        "enabled = true\n"
+        f'cli_bin = "{missing_cli}"\n'
+        "\n"
+        "[summarizer]\n"
+        "enabled = true\n"
+        f'cli_bin = "{missing_cli}"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TMUX_NOTIFY_DB", str(db_path))
+    monkeypatch.setenv("TMUX_NOTIFY_CONFIG", str(cfg_path))
+    monkeypatch.setenv("TMUX_PANE", "%10")
+    monkeypatch.setattr("tmux_notify.cli.TmuxController", lambda cfg: MagicMock())
+
+    assert (
+        main(
+            [
+                "--conversation-id",
+                "11111111-2222-3333-4444-555555555555",
+                "--emit-decision",
+                "--",
+                "Jetski Run Completed",
+                "Done in 90s",
+            ]
+        )
+        == 0
+    )
+    out = json.loads(capsys.readouterr().out.strip())
+    assert out["classification"] == "NOTIFY_NORMAL"
+    assert out["external_allowed"] is True
+    assert out["summary"] == ""

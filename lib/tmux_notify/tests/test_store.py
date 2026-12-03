@@ -367,3 +367,63 @@ def test_insert_pre_read_keeps_active_without_incrementing_unread_badges(
     assert store.badge_counts(now=1020.0) == (1, 0)
     active = store.list_active(now=1020.0)
     assert [n.id for n in active] == [unread.id, preread.id]
+
+
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0005
+def test_insert_persists_sanitized_summary_separately_from_message(
+    tmp_path: Path,
+) -> None:
+    store = NotificationStore(tmp_path / "summary.db", RetentionConfig(24, 90, 2000))
+    notif = store.insert(
+        "Jetski Run Completed",
+        "Workspace [ws]: Agent finished in 84s",
+        summary="Notification filter: passed 251 tests, ready to commit.\x1b[31m",
+        now=1000.0,
+    )
+    assert notif.summary == "Notification filter: passed 251 tests, ready to commit."
+    assert notif.message == "Workspace [ws]: Agent finished in 84s"
+    reloaded = store.get(notif.id)
+    assert reloaded is not None
+    assert reloaded.summary == "Notification filter: passed 251 tests, ready to commit."
+
+
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0005
+def test_legacy_db_without_summary_column_migrates_cleanly(tmp_path: Path) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "legacy_no_summary.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        CREATE TABLE notifications (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at REAL NOT NULL,
+            title TEXT NOT NULL,
+            message TEXT NOT NULL,
+            source_pane TEXT,
+            source_session TEXT,
+            is_read INTEGER NOT NULL DEFAULT 0,
+            is_archived INTEGER NOT NULL DEFAULT 0,
+            read_at REAL,
+            archived_at REAL,
+            tags TEXT NOT NULL DEFAULT ''
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO notifications (created_at, title, message, is_read, is_archived, tags)
+        VALUES (1000.0, 'Old', 'Legacy row', 0, 0, '')
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    store = NotificationStore(db_path, RetentionConfig(24, 90, 2000))
+    rows = store.list_all(now=1010.0)
+    assert len(rows) == 1
+    assert rows[0].title == "Old"
+    assert rows[0].summary == ""
+
+    new_row = store.insert("New", "Raw body", summary="ASRF: rollout ready.", now=1020.0)
+    assert new_row.summary == "ASRF: rollout ready."

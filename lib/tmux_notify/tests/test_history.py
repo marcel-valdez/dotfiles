@@ -271,3 +271,30 @@ def test_history_line_and_preview_highlight_urgent_and_tags():
     assert "Tags:" in plain
     assert "[URGENT]" in plain
     assert "[ops]" in plain
+
+
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0005
+def test_history_line_and_preview_surface_summary_when_present():
+    notif = Notification(
+        12,
+        1700000000.0,
+        "Jetski Run Completed",
+        "Workspace [ws]: Agent finished in 84s",
+        "%5",
+        "default",
+        False,
+        False,
+        None,
+        None,
+        (),
+        "Notification filter: passed 251 tests, ready to commit.",
+    )
+    line = format_history_line(notif)
+    parts = line.split("\t")
+    assert len(parts) == 4
+    assert "Notification filter: passed 251 tests" in _strip_ansi(parts[3])
+
+    preview = render_preview(notif, width=70)
+    plain = _strip_ansi(preview)
+    assert "Summary:" in plain
+    assert "Notification filter: passed 251 tests" in plain

@@ -89,8 +89,8 @@ case "${tier}" in
   SILENT_ARCHIVE) ext="false"; arch="true" ;;
   NOTIFY_READ) ext="false"; rd="true" ;;
 esac
-printf '{"classification":"%s","archived":%s,"is_read":%s,"external_allowed":%s,"tags":[]}\n' \
-  "${tier}" "${arch}" "${rd}" "${ext}"
+printf '{"classification":"%s","archived":%s,"is_read":%s,"external_allowed":%s,"tags":[],"summary":"%s"}\n' \
+  "${tier}" "${arch}" "${rd}" "${ext}" "${MOCK_SUMMARY:-}"
 EOF
 chmod +x "${FAKE_BIN}/tmux-notify"
 
@@ -164,6 +164,18 @@ HOME="${FAKE_HOME}" PATH="${NO_TN_BIN}:/usr/bin:/bin" \
   bash "${SCRIPT_UNDER_TEST}" "FailOpen Absent" "Still notifies when receiver absent"
 sleep 0.3
 assert_contains "${OSC_LOG_MISSING}" "FailOpen Absent" "fails open to OSC 99 when tmux-notify is absent"
+
+echo "=== Test 5: Leads OSC 99 body with receiver summary when non-empty ==="
+TN_LOG="${TMP_DIR}/tn_sum.log"
+OSC_LOG="${TMP_DIR}/osc_sum.log"
+HOME="${FAKE_HOME}" PATH="${FAKE_BIN}:${PATH}" \
+  TEST_TN_LOG="${TN_LOG}" TEST_OSC_LOG="${OSC_LOG}" \
+  MOCK_TIER="NOTIFY_NORMAL" \
+  MOCK_SUMMARY="ASRF transpiler: passed tests, ready for review." \
+  TMUX_PANE="%77" DISPLAY="" \
+  bash "${SCRIPT_UNDER_TEST}" "Build Done" "Raw details here"
+sleep 0.3
+assert_contains "${OSC_LOG}" "Build Done|ASRF transpiler: passed tests, ready for review." "leads OSC 99 body with receiver summary"
 
 echo "agent_notify tests: ${PASS_CNT} passed, ${FAIL_CNT} failed"
 (( FAIL_CNT == 0 ))

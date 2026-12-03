@@ -88,18 +88,21 @@ def _parse_selected_id(stdout: str) -> int | None:
     return None
 
 
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0005
 def format_history_line(n: Notification) -> str:
     """Format a notification as a single tab-delimited ANSI line for fzf."""
     badge, _, _ = _STATUS_BADGES[_status_key(n)]
     ts_str = _format_timestamp(n.created_at)
     title = _single_line(n.title) or "NOTIFICATION"
-    body = _single_line(n.message)
+    summary_text = _single_line(n.summary) if n.summary else ""
+    body = summary_text or _single_line(n.message)
     summary = f"{title} — {body}" if body else title
     if n.is_urgent:
         summary = f"\x1b[1;97;41m[URGENT]\x1b[0m {summary}"
     return f"{n.id}\t{ts_str}\t{badge}\t{summary}"
 
 
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0005
 def render_preview(n: Notification, width: int = 80) -> str:
     """Render ANSI-colored notification metadata and wrapped body for fzf --preview."""
     effective_width = max(20, int(width))
@@ -155,6 +158,12 @@ def render_preview(n: Notification, width: int = 80) -> str:
         if clean_session and clean_pane:
             src_parts.append((")", "dim"))
         console.print(Text.assemble(*src_parts))
+
+    clean_summary = _single_line(n.summary) if n.summary else ""
+    if clean_summary:
+        console.print(
+            Text.assemble(("Summary: ", "dim"), (clean_summary, "bold cyan"))
+        )
 
     console.print(Rule(style="dim"))
     console.print(_build_body_renderable(n.message))

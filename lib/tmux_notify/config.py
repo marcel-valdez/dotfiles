@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Set
 from dataclasses import dataclass
+from enum import Enum
 import math
 import os
 from pathlib import Path
@@ -23,7 +24,59 @@ VALID_POSITIONS: frozenset[str] = frozenset(
 VALID_RULE_ACTIONS: frozenset[str] = frozenset({"keep", "archive", "read"})
 
 DEFAULT_CLASSIFIER_CLI_BIN = "/google/bin/releases/jetski-devs/tools/cli"
-DEFAULT_CLASSIFIER_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_CLASSIFIER_MODEL = "flash-lite"
+DEFAULT_SUMMARIZER_TIMEOUT_SECS = 12.0
+
+
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0005
+class SummaryStyle(str, Enum):
+    """Configurable verbosity levels for glanceable notification summaries.
+
+    Levels map directly to cognitive reading-time budgets:
+        - ``SHORTEST``: ~1.5s telegraphic headline (<=12 words, <=85 chars).
+        - ``SHORT``: <=3s 1-sentence schema-first cue (<=16 words, <=110 chars).
+        - ``RICH``: <=5-6s 1-sentence cue with counts/IDs (<=26 words, <=170 chars).
+        - ``PARAGRAPH``: <=10s 2-3 sentence overview (<=55 words, <=340 chars).
+
+    Usage Example:
+        >>> SummaryStyle.SHORT.value
+        'SHORT'
+    """
+
+    SHORTEST = "SHORTEST"
+    SHORT = "SHORT"
+    RICH = "RICH"
+    PARAGRAPH = "PARAGRAPH"
+
+
+VALID_SUMMARY_STYLES: frozenset[str] = frozenset(style.value for style in SummaryStyle)
+
+
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0005
+def parse_summary_style(raw: str) -> SummaryStyle:
+    """Parse a canonical ``SummaryStyle`` enum value case-insensitively.
+
+    Args:
+        raw: Candidate style name (e.g. ``"SHORT"``, ``"rich"``).
+
+    Returns:
+        Matching ``SummaryStyle`` member.
+
+    Raises:
+        ValueError: When *raw* is not one of the supported style names.
+
+    Usage Example:
+        >>> parse_summary_style("shortest")
+        <SummaryStyle.SHORTEST: 'SHORTEST'>
+    """
+    normalized = raw.strip().upper()
+    try:
+        return SummaryStyle(normalized)
+    except ValueError as exc:
+        raise ValueError(
+            f"Unsupported summary style {raw!r}; expected one of "
+            f"{sorted(VALID_SUMMARY_STYLES)}"
+        ) from exc
 
 _PERCENT_RE = re.compile(r"^([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*%$")
 _INT_RE = re.compile(r"^[+-]?\d+$")
@@ -129,7 +182,7 @@ class ClassifierConfig:
     Usage Example:
         >>> cfg = ClassifierConfig(enabled=True, timeout_secs=3.0)
         >>> cfg.model
-        'gemini-3.5-flash-lite'
+        'flash-lite'
     """
 
     enabled: bool = False
@@ -142,6 +195,31 @@ class ClassifierConfig:
     transcript_max_messages: int = 8
     transcript_max_chars: int = 3000
     transcript_path_templates: tuple[str, ...] = ()
+
+
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0005
+@dataclass(frozen=True, **DATACLASS_SLOTS)
+class SummarizerConfig:
+    """Configuration for the optional parallel Flash overview summarizer.
+
+    Disabled by default (``enabled=False``) so standard ingestion has zero LLM
+    latency. When enabled, notifications carrying conversation or transcript
+    context generate a domain-anchored glanceable overview concurrently with
+    Stage 2 classification (or solo on Stage 1 keep/urgent alerts), failing
+    soft to an empty summary whenever endpoints are unreachable or invalid.
+
+    Usage Example:
+        >>> cfg = SummarizerConfig(enabled=True, style=SummaryStyle.SHORT)
+        >>> cfg.timeout_secs
+        12.0
+    """
+
+    enabled: bool = False
+    cli_bin: str = DEFAULT_CLASSIFIER_CLI_BIN
+    model: str = DEFAULT_CLASSIFIER_MODEL
+    style: SummaryStyle = SummaryStyle.SHORT
+    timeout_secs: float = DEFAULT_SUMMARIZER_TIMEOUT_SECS
+    max_input_chars: int = 3000
 
 
 @dataclass(frozen=True, **DATACLASS_SLOTS)
@@ -157,6 +235,7 @@ class NotifyConfig:
     config_path: Path
     rules: tuple[FilterRule, ...] = ()
     classifier: ClassifierConfig = ClassifierConfig()
+    summarizer: SummarizerConfig = SummarizerConfig()
 
 
 def normalize_tags(raw_tags: Iterable[str]) -> tuple[str, ...]:
@@ -633,6 +712,54 @@ def _parse_classifier(data: Mapping[str, Any], env: Mapping[str, str]) -> Classi
     )
 
 
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0005
+def _parse_summarizer(
+    data: Mapping[str, Any], env: Mapping[str, str]
+) -> SummarizerConfig:
+    """Parse and validate optional ``[summarizer]`` TOML settings."""
+    sum_sec = _get_section(data, "summarizer")
+    sum_def = SummarizerConfig()
+    raw_cli_bin = _read_nonempty_str(sum_sec, "cli_bin", sum_def.cli_bin)
+    resolved_cli_bin = str(_expand_env_path(raw_cli_bin, env))
+
+    style = sum_def.style
+    if "style" in sum_sec:
+        raw_style = sum_sec["style"]
+        if isinstance(raw_style, str):
+            try:
+                style = parse_summary_style(raw_style)
+            except ValueError:
+                _warn(
+                    f"invalid summarizer.style {raw_style!r}; "
+                    f"using default {sum_def.style.value!r}"
+                )
+        else:
+            _warn(
+                f"invalid summarizer.style {raw_style!r}; "
+                f"using default {sum_def.style.value!r}"
+            )
+
+    return SummarizerConfig(
+        enabled=_read_bool(sum_sec, "enabled", sum_def.enabled),
+        cli_bin=resolved_cli_bin,
+        model=_read_nonempty_str(sum_sec, "model", sum_def.model),
+        style=style,
+        timeout_secs=_read_float(
+            sum_sec,
+            "timeout_secs",
+            sum_def.timeout_secs,
+            minimum=0.0,
+            inclusive=False,
+        ),
+        max_input_chars=_read_int(
+            sum_sec,
+            "max_input_chars",
+            sum_def.max_input_chars,
+            minimum=128,
+        ),
+    )
+
+
 def resolve_dimension(value: str | int, total: int, minimum: int = 1) -> int:
     """Resolve an absolute column/row count or percentage string against *total*."""
     computed = minimum
@@ -779,6 +906,7 @@ def load_config(
 
     rules = _parse_rules(data)
     classifier = _parse_classifier(data, env_map)
+    summarizer = _parse_summarizer(data, env_map)
 
     return NotifyConfig(
         behavior=behavior,
@@ -790,4 +918,5 @@ def load_config(
         config_path=config_path,
         rules=rules,
         classifier=classifier,
+        summarizer=summarizer,
     )

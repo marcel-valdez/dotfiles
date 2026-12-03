@@ -12,7 +12,7 @@ from typing import TypeVar
 
 from tmux_notify._compat import DATACLASS_SLOTS
 from tmux_notify.config import RetentionConfig, normalize_tags
-from tmux_notify.sanitize import sanitize_text, sanitize_title
+from tmux_notify.sanitize import sanitize_plain_text, sanitize_text, sanitize_title
 
 _T = TypeVar("_T")
 
@@ -31,7 +31,8 @@ _SCHEMA_STATEMENTS = (
         is_archived INTEGER NOT NULL DEFAULT 0,
         read_at REAL,
         archived_at REAL,
-        tags TEXT NOT NULL DEFAULT ''
+        tags TEXT NOT NULL DEFAULT '',
+        summary TEXT NOT NULL DEFAULT ''
     )
     """,
     """
@@ -65,6 +66,7 @@ class Notification:
     read_at: float | None
     archived_at: float | None
     tags: tuple[str, ...] = ()
+    summary: str = ""
 
     @property
     def is_urgent(self) -> bool:
@@ -87,7 +89,9 @@ def _deserialize_tags(raw: str | None) -> tuple[str, ...]:
 
 
 def _row_to_notification(row: sqlite3.Row) -> Notification:
-    raw_tags = row["tags"] if "tags" in row.keys() else ""
+    cols = row.keys()
+    raw_tags = row["tags"] if "tags" in cols else ""
+    raw_summary = row["summary"] if "summary" in cols else ""
     return Notification(
         id=int(row["id"]),
         created_at=float(row["created_at"]),
@@ -102,6 +106,7 @@ def _row_to_notification(row: sqlite3.Row) -> Notification:
             float(row["archived_at"]) if row["archived_at"] is not None else None
         ),
         tags=_deserialize_tags(raw_tags),
+        summary=str(raw_summary or ""),
     )
 
 
@@ -181,6 +186,10 @@ class NotificationStore:
                 conn.execute(
                     "ALTER TABLE notifications ADD COLUMN tags TEXT NOT NULL DEFAULT ''"
                 )
+            if "summary" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE notifications ADD COLUMN summary TEXT NOT NULL DEFAULT ''"
+                )
 
         self._execute_with_retry(_apply, write=True, init_wal=True)
 
@@ -232,6 +241,7 @@ class NotificationStore:
         return archived_cnt, pruned_cnt
 
     # Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0003
+    # Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0005
     def insert(
         self,
         title: str,
@@ -243,6 +253,7 @@ class NotificationStore:
         is_read: bool = False,
         is_archived: bool = False,
         tags: Sequence[str] = (),
+        summary: str = "",
     ) -> Notification:
         """Sanitize and insert a notification, enforcing retention atomically.
 
@@ -259,6 +270,8 @@ class NotificationStore:
                 archived (``is_archived=1``, ``archived_at=now``) so it stays
                 in history without incrementing unread counts.
             tags: Optional sequence of tag tokens (e.g. ``("urgent",)``).
+            summary: Optional plain-text glanceable overview summary stored
+                separately from the raw notification message body.
 
         Returns:
             The persisted ``Notification`` record.
@@ -271,6 +284,7 @@ class NotificationStore:
         ts = _resolve_now(now)
         clean_title = sanitize_title(title) or "NOTIFICATION"
         clean_message = sanitize_text(message)
+        clean_summary = sanitize_plain_text(summary) if summary else ""
         read_int = 1 if is_read else 0
         read_at = ts if is_read else None
         archived_int = 1 if is_archived else 0
@@ -282,9 +296,9 @@ class NotificationStore:
                 """
                 INSERT INTO notifications (
                     created_at, title, message, source_pane, source_session,
-                    is_read, read_at, is_archived, archived_at, tags
+                    is_read, read_at, is_archived, archived_at, tags, summary
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ts,
@@ -297,6 +311,7 @@ class NotificationStore:
                     archived_int,
                     archived_at,
                     tags_str,
+                    clean_summary,
                 ),
             )
             notif_id = cur.lastrowid

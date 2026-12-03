@@ -303,7 +303,7 @@ def test_rules_and_classifier_defaults_when_omitted(tmp_path: Path) -> None:
     assert cfg.rules == ()
     assert cfg.classifier == ClassifierConfig()
     assert cfg.classifier.enabled is False
-    assert cfg.classifier.model == "gemini-3.5-flash-lite"
+    assert cfg.classifier.model == "flash-lite"
     assert cfg.classifier.timeout_secs == 4.0
     assert cfg.classifier.max_input_chars == 1200
     assert cfg.classifier.auto_archive_enabled is True
@@ -486,3 +486,63 @@ def test_stage1_read_action_and_classifier_transcript_settings_parse(
     assert cfg.classifier.transcript_path_templates == (
         "~/.logs/{conversation_id}/transcript.jsonl",
     )
+
+
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0005
+def test_summarizer_config_parses_all_summary_styles_and_defaults(
+    tmp_path: Path,
+) -> None:
+    from tmux_notify.config import SummarizerConfig, SummaryStyle
+
+    default_cfg = load_config(path=tmp_path / "missing.toml", env={"HOME": str(tmp_path)})
+    assert default_cfg.summarizer == SummarizerConfig()
+    assert default_cfg.summarizer.enabled is False
+    assert default_cfg.summarizer.style is SummaryStyle.SHORT
+    assert default_cfg.summarizer.timeout_secs == 12.0
+
+    for raw_style, expected in (
+        ("SHORTEST", SummaryStyle.SHORTEST),
+        ("short", SummaryStyle.SHORT),
+        ("Rich", SummaryStyle.RICH),
+        ("PARAGRAPH", SummaryStyle.PARAGRAPH),
+    ):
+        cfg_path = tmp_path / f"sum_{raw_style}.toml"
+        cfg_path.write_text(
+            "[summarizer]\n"
+            "enabled = true\n"
+            'cli_bin = "~/bin/fake-llm"\n'
+            'model = "gemini-3.5-flash-lite"\n'
+            f'style = "{raw_style}"\n'
+            "timeout_secs = 9.5\n",
+            encoding="utf-8",
+        )
+        cfg = load_config(path=cfg_path, env={"HOME": str(tmp_path)})
+        assert cfg.summarizer.enabled is True
+        assert cfg.summarizer.cli_bin == str(tmp_path / "bin" / "fake-llm")
+        assert cfg.summarizer.model == "gemini-3.5-flash-lite"
+        assert cfg.summarizer.style is expected
+        assert cfg.summarizer.timeout_secs == 9.5
+
+
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0005
+def test_invalid_summarizer_style_and_fields_warn_and_fallback(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from tmux_notify.config import SummaryStyle
+
+    cfg_path = tmp_path / "bad_sum.toml"
+    cfg_path.write_text(
+        "[summarizer]\n"
+        'enabled = "yes"\n'
+        'cli_bin = ""\n'
+        'model = ""\n'
+        'style = "NOVEL"\n'
+        "timeout_secs = -2\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(path=cfg_path, env={"HOME": str(tmp_path)})
+    err = capsys.readouterr().err.lower()
+    assert "config warning" in err
+    assert cfg.summarizer.enabled is False
+    assert cfg.summarizer.style is SummaryStyle.SHORT
+    assert cfg.summarizer.timeout_secs == 12.0

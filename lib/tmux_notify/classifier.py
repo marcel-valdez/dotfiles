@@ -27,6 +27,7 @@ import json
 import math
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -40,6 +41,12 @@ from tmux_notify.config import (
     FilterRule,
     NotifyConfig,
     normalize_tags,
+)
+from tmux_notify.model_resolver import (
+    is_cli_binary_available,
+    is_invalid_model_error,
+    is_moving_model_alias,
+    resolve_model_name,
 )
 from tmux_notify.sanitize import sanitize_text
 
@@ -477,12 +484,16 @@ def build_classifier_prompt(
     )
 
 
-def build_classifier_argv(cfg: ClassifierConfig, prompt: str) -> list[str]:
+def build_classifier_argv(
+    cfg: ClassifierConfig, prompt: str, *, model_override: str | None = None
+) -> list[str]:
     """Build headless prompt-only CLI argv for Stage 2 Flash-Lite classification.
 
     Args:
         cfg: Resolved ``ClassifierConfig``.
         prompt: Prompt text constructed by ``build_classifier_prompt``.
+        model_override: Optional concrete model slug resolved from a moving
+            placeholder alias (defaults to ``cfg.model``).
 
     Returns:
         Command-line argument list suitable for ``subprocess.Popen``.
@@ -507,7 +518,7 @@ def build_classifier_argv(cfg: ClassifierConfig, prompt: str) -> list[str]:
         "--print-timeout",
         f"{timeout_secs}s",
         "--model",
-        cfg.model,
+        model_override or cfg.model,
         f"--print={prompt}",
     ]
 
@@ -738,15 +749,63 @@ def classify_with_flash_lite(
             classification=TIER_NOTIFY_NORMAL,
         )
 
+    # Deterministic-only fast-path when the configured LLM CLI binary is absent.
+    if runner is None and not is_cli_binary_available(cfg.cli_bin):
+        _warn(
+            f"failed to execute classifier '{cfg.cli_bin}': binary unavailable; "
+            "falling back to deterministic NOTIFY_NORMAL"
+        )
+        return IngestionDecision(
+            archived=False,
+            is_read=False,
+            tags=(),
+            decided_by="fallback",
+            classification=TIER_NOTIFY_NORMAL,
+        )
+
+    resolved_model = cfg.model
+    if runner is None and is_moving_model_alias(cfg.model):
+        resolved = resolve_model_name(
+            cfg.model, cfg.cli_bin, catalog_timeout_secs=cfg.timeout_secs
+        )
+        if not resolved:
+            _warn(
+                f"unable to resolve moving model alias '{cfg.model}'; "
+                "falling back to NOTIFY_NORMAL"
+            )
+            return IngestionDecision(
+                archived=False,
+                is_read=False,
+                tags=(),
+                decided_by="fallback",
+                classification=TIER_NOTIFY_NORMAL,
+            )
+        resolved_model = resolved
+
     prompt = build_classifier_prompt(ctx, max_input_chars=cfg.max_input_chars)
-    argv = build_classifier_argv(cfg, prompt)
     neutral_cwd = tempfile.gettempdir()
 
-    try:
+    def _invoke(model_slug: str) -> _ClassifierProcResult:
+        argv = build_classifier_argv(cfg, prompt, model_override=model_slug)
         if runner is not None:
-            result = _normalize_proc_result(runner(argv, neutral_cwd, cfg.timeout_secs))
-        else:
-            result = _run_classifier_subprocess(argv, neutral_cwd, cfg.timeout_secs)
+            return _normalize_proc_result(runner(argv, neutral_cwd, cfg.timeout_secs))
+        return _run_classifier_subprocess(argv, neutral_cwd, cfg.timeout_secs)
+
+    try:
+        result = _invoke(resolved_model)
+        if (
+            runner is None
+            and is_moving_model_alias(cfg.model)
+            and is_invalid_model_error(result.stderr, result.stdout)
+        ):
+            refreshed = resolve_model_name(
+                cfg.model,
+                cfg.cli_bin,
+                force_refresh=True,
+                catalog_timeout_secs=cfg.timeout_secs,
+            )
+            if refreshed and refreshed != resolved_model:
+                result = _invoke(refreshed)
     except subprocess.TimeoutExpired:
         _warn(
             f"Flash-Lite timed out after {cfg.timeout_secs:.1f}s; "

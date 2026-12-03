@@ -202,3 +202,50 @@ def test_load_recent_context_respects_max_chars_and_handles_missing_file() -> No
         final_output_text="   ",
     )
     assert empty is None
+
+
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0005
+def test_load_conversation_context_extracts_latest_explicit_user_request_ignoring_stale_turn_zero(
+    tmp_path: Path,
+) -> None:
+    from tmux_notify.transcript import load_conversation_context
+
+    tpath = tmp_path / "multi_topic.jsonl"
+    records = [
+        {
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "content": "<USER_REQUEST>\nFix weird manpage formatting from 5 days ago.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\ntime\n</ADDITIONAL_METADATA>",
+        },
+        {
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "content": "Updated MANPAGER.",
+        },
+        {
+            "step_index": 20,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "content": "<USER_REQUEST>\nAdd a 1-sentence notification summarizer with evalin tests.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nlocal time\n</ADDITIONAL_METADATA>",
+        },
+        {
+            "step_index": 21,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "content": "Implemented summarizer and ran all unit tests.",
+        },
+    ]
+    tpath.write_text(
+        "\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8"
+    )
+
+    ctx = load_conversation_context(transcript_path=str(tpath))
+    assert ctx.latest_user_request is not None
+    assert "1-sentence notification summarizer" in ctx.latest_user_request
+    assert "manpage" not in ctx.latest_user_request
+    assert "<USER_REQUEST>" not in ctx.latest_user_request
+    assert "<ADDITIONAL_METADATA>" not in ctx.latest_user_request
+    assert ctx.recent_excerpt is not None
+    assert "Implemented summarizer" in ctx.recent_excerpt

@@ -15,19 +15,54 @@ Usage Example:
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import re
 
+from tmux_notify._compat import DATACLASS_SLOTS
 from tmux_notify.sanitize import sanitize_text
 
 _CONVERSATION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 _SGR_RE = re.compile(r"\x1b\[[0-9;:]*m")
+_ADDITIONAL_METADATA_RE = re.compile(
+    r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>",
+    re.DOTALL | re.IGNORECASE,
+)
+_USER_REQUEST_RE = re.compile(
+    r"<USER_REQUEST>(.*?)</USER_REQUEST>",
+    re.DOTALL | re.IGNORECASE,
+)
 
 _DEFAULT_TAIL_BYTES = 262144
 _DEFAULT_MAX_MESSAGES = 8
 _DEFAULT_MAX_CHARS = 3000
 _PER_MESSAGE_CHAR_LIMIT = 600
+
+
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0005
+@dataclass(frozen=True, **DATACLASS_SLOTS)
+class ConversationContext:
+    """Bounded conversation context extracted from one EOF-tail transcript read.
+
+    Attributes:
+        recent_excerpt: Chronological tail excerpt for classification and
+            summarization, or ``None`` when no context exists.
+        latest_user_request: Most recent explicit user prompt inside the tail
+            window (stripped of wrapper metadata), used as the domain retrieval
+            anchor so stale Turn-0 topics in long-lived sessions do not bleed.
+
+    Usage Example:
+        >>> ctx = ConversationContext(
+        ...     recent_excerpt="[MODEL] Done.",
+        ...     latest_user_request="Fix notification filter.",
+        ... )
+        >>> ctx.latest_user_request
+        'Fix notification filter.'
+    """
+
+    recent_excerpt: str | None = None
+    latest_user_request: str | None = None
 
 
 # Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0004
@@ -136,6 +171,15 @@ def _extract_tool_names(raw_tool_calls: object) -> list[str]:
     return names
 
 
+def _extract_clean_user_request(raw_content: str) -> str:
+    """Strip wrapper tags and metadata blocks from an explicit user turn."""
+    without_meta = _ADDITIONAL_METADATA_RE.sub(" ", raw_content)
+    req_matches = _USER_REQUEST_RE.findall(without_meta)
+    candidate = req_matches[-1] if req_matches else without_meta
+    candidate = re.sub(r"</?USER_REQUEST>", " ", candidate, flags=re.IGNORECASE)
+    return _clean_snippet(candidate, _PER_MESSAGE_CHAR_LIMIT)
+
+
 def _format_step_record(record: dict[str, object]) -> tuple[str, str] | None:
     """Convert one parsed JSONL transcript step into ``(role, formatted_line)``."""
     step_type = str(record.get("type") or "").upper()
@@ -159,8 +203,8 @@ def _format_step_record(record: dict[str, object]) -> tuple[str, str] | None:
         body = _clean_snippet(error_text or content, _PER_MESSAGE_CHAR_LIMIT)
         return ("ERROR", f"[ERROR] {body}") if body else None
 
-    if step_type == "USER_INPUT" or source == "USER":
-        body = _clean_snippet(content, _PER_MESSAGE_CHAR_LIMIT)
+    if step_type == "USER_INPUT" or source in ("USER", "USER_EXPLICIT"):
+        body = _extract_clean_user_request(content)
         return ("USER", f"[USER] {body}") if body else None
 
     if step_type == "PLANNER_RESPONSE" or source == "MODEL":
@@ -215,7 +259,8 @@ def _truncate_tail_chars(entries: Sequence[str], max_chars: int) -> str:
 
 
 # Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0002
-def load_recent_conversation_context(
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0005
+def load_conversation_context(
     *,
     transcript_path: str | None = None,
     conversation_id: str | None = None,
@@ -225,14 +270,14 @@ def load_recent_conversation_context(
     max_messages: int = _DEFAULT_MAX_MESSAGES,
     max_chars: int = _DEFAULT_MAX_CHARS,
     home_dir: Path | None = None,
-) -> str | None:
-    """Extract a bounded recent conversation excerpt for notification classification.
+) -> ConversationContext:
+    """Extract both recent tail excerpt and latest explicit user request in one read.
 
     Reads only the trailing *tail_bytes* window of the resolved JSONL transcript
-    (never loading an unbounded file into memory), keeps user, model, and error
-    turns while skipping raw tool output and ambient memory injections, and
-    merges optional *final_output_text* when not already present in the last
-    model turn.
+    (never loading an unbounded file into memory), captures the latest explicit
+    ``USER_INPUT`` turn for domain anchoring (avoiding stale Turn-0 drift in
+    multi-topic sessions), keeps recent user/model/error turns, and merges
+    optional *final_output_text* when not already present in the last model turn.
 
     Args:
         transcript_path: Explicit path to a JSONL transcript file.
@@ -241,18 +286,20 @@ def load_recent_conversation_context(
         final_output_text: Optional final turn text provided directly by the
             producer hook to guard against transcript flush lag.
         tail_bytes: Maximum bytes read from the end of the transcript file.
-        max_messages: Maximum number of recent turns retained.
-        max_chars: Maximum total characters returned.
+        max_messages: Maximum number of recent turns retained in ``recent_excerpt``.
+        max_chars: Maximum total characters retained in ``recent_excerpt``.
         home_dir: Optional home directory override for expanding ``~``.
 
     Returns:
-        Compact multi-line excerpt string, or ``None`` if no context exists.
+        ``ConversationContext`` with ``recent_excerpt`` and ``latest_user_request``.
 
     Usage Example:
-        >>> load_recent_conversation_context(final_output_text="Ready for review.")
+        >>> ctx = load_conversation_context(final_output_text="Ready for review.")
+        >>> ctx.recent_excerpt
         '[MODEL (final)] Ready for review.'
     """
     formatted_turns: list[tuple[str, str]] = []
+    latest_user_request: str | None = None
     resolved = resolve_transcript_path(
         transcript_path=transcript_path,
         conversation_id=conversation_id,
@@ -272,7 +319,12 @@ def load_recent_conversation_context(
                 continue
             turn = _format_step_record(parsed)
             if turn is not None:
-                formatted_turns.append(turn)
+                role, formatted = turn
+                formatted_turns.append((role, formatted))
+                if role == "USER":
+                    source = str(parsed.get("source") or "").upper()
+                    if source != "SYSTEM_SDK":
+                        latest_user_request = formatted.removeprefix("[USER] ").strip() or None
 
     if max_messages > 0 and len(formatted_turns) > max_messages:
         formatted_turns = formatted_turns[-max_messages:]
@@ -292,7 +344,56 @@ def load_recent_conversation_context(
             if max_messages > 0 and len(formatted_turns) > max_messages:
                 formatted_turns = formatted_turns[-max_messages:]
 
-    if not formatted_turns:
-        return None
+    recent_excerpt = (
+        _truncate_tail_chars([line for _, line in formatted_turns], max_chars)
+        if formatted_turns
+        else None
+    )
+    return ConversationContext(
+        recent_excerpt=recent_excerpt,
+        latest_user_request=latest_user_request,
+    )
 
-    return _truncate_tail_chars([line for _, line in formatted_turns], max_chars)
+
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0002
+def load_recent_conversation_context(
+    *,
+    transcript_path: str | None = None,
+    conversation_id: str | None = None,
+    path_templates: Sequence[str] = (),
+    final_output_text: str | None = None,
+    tail_bytes: int = _DEFAULT_TAIL_BYTES,
+    max_messages: int = _DEFAULT_MAX_MESSAGES,
+    max_chars: int = _DEFAULT_MAX_CHARS,
+    home_dir: Path | None = None,
+) -> str | None:
+    """Extract a bounded recent conversation excerpt for notification classification.
+
+    Args:
+        transcript_path: Explicit path to a JSONL transcript file.
+        conversation_id: Safe conversation identifier for template lookup.
+        path_templates: Ordered path templates containing ``{conversation_id}``.
+        final_output_text: Optional final turn text provided directly by the
+            producer hook to guard against transcript flush lag.
+        tail_bytes: Maximum bytes read from the end of the transcript file.
+        max_messages: Maximum number of recent turns retained.
+        max_chars: Maximum total characters returned.
+        home_dir: Optional home directory override for expanding ``~``.
+
+    Returns:
+        Compact multi-line excerpt string, or ``None`` if no context exists.
+
+    Usage Example:
+        >>> load_recent_conversation_context(final_output_text="Ready for review.")
+        '[MODEL (final)] Ready for review.'
+    """
+    return load_conversation_context(
+        transcript_path=transcript_path,
+        conversation_id=conversation_id,
+        path_templates=path_templates,
+        final_output_text=final_output_text,
+        tail_bytes=tail_bytes,
+        max_messages=max_messages,
+        max_chars=max_chars,
+        home_dir=home_dir,
+    ).recent_excerpt
