@@ -966,3 +966,36 @@ async def test_urgent_notifications_sort_first_render_badge_and_sync_urgent_coun
         assert "[URGENT]" in _header_text(app)
         assert tmux.badge_calls[-1] == 3
         assert tmux.urgent_badge_calls[-1] == 1
+
+
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0003
+@pytest.mark.asyncio
+async def test_notify_read_arrival_reloads_silently_without_jumping_selection(
+    tmp_path: Path,
+) -> None:
+    cfg = _make_cfg(tmp_path)
+    store = _make_store(cfg)
+    tmux = StubTmuxController(cfg)
+    base = time.time()
+
+    n_first = store.insert("First", "Old read item", now=base - 200.0)
+    n_second = store.insert("Second", "Currently viewed", now=base - 100.0)
+    store.mark_read(n_first.id, now=base - 150.0)
+    store.mark_read(n_second.id, now=base - 90.0)
+
+    app = NotificationViewerApp(store, cfg, tmux, "/bin/tmux-notify")
+    async with app.run_test(size=(80, 12)) as pilot:
+        # Navigate onto n_first (index 1 in read list).
+        await pilot.press("ctrl+n")
+        assert app.current_id == n_first.id
+
+        # A NOTIFY_READ arrival enters the read list without yanking current_id.
+        n_read = store.insert(
+            "Uncertain", "Maybe internal", now=base - 10.0, is_read=True
+        )
+        app.reload_from_store()
+        await pilot.pause()
+        assert app.current_id == n_first.id
+        assert app.pending_jump_to_latest is False
+        assert any(item.id == n_read.id for item in app.queue)
+        assert tmux.badge_calls[-1] == 0

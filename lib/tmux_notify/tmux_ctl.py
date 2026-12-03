@@ -16,6 +16,7 @@ from typing import Any
 
 from tmux_notify._compat import DATACLASS_SLOTS
 from tmux_notify.config import NotifyConfig, resolve_dimension
+from tmux_notify.transcript import is_valid_conversation_id
 
 # Exact parity with .tmux.conf 3.8+ %if version guard.
 _FLOATING_VERSION_RE = re.compile(
@@ -59,6 +60,71 @@ def _read_pid_cmdline(pid: int) -> bytes | None:
         return None
     cmdline = proc.stdout.strip()
     return cmdline if proc.returncode == 0 and cmdline else None
+
+
+def _pids_on_tty(pane_tty: str, fallback_pid: int) -> list[int]:
+    """Return PIDs attached to *pane_tty*, falling back to *fallback_pid*."""
+    pids: list[int] = []
+    if pane_tty:
+        tty_arg = pane_tty.removeprefix("/dev/")
+        try:
+            proc = subprocess.run(
+                ["ps", "-t", tty_arg, "-o", "pid="],
+                capture_output=True,
+                text=True,
+                timeout=_PS_TIMEOUT_SEC,
+                check=False,
+            )
+            if proc.returncode == 0:
+                pids = [
+                    int(tok)
+                    for tok in proc.stdout.split()
+                    if tok.strip().isdigit()
+                ]
+        except (OSError, subprocess.SubprocessError):
+            pids = []
+    if not pids and fallback_pid > 0:
+        pids = [fallback_pid]
+    return pids
+
+
+def _pid_matches_conversation(pid: int, conversation_id: str) -> bool:
+    """Return True if *pid* holds a presence lock or CLI flag for *conversation_id*."""
+    lock_suffix = f"presence/{conversation_id}.lock"
+    if _PROC_ROOT.is_dir():
+        fd_dir = _PROC_ROOT / str(pid) / "fd"
+        try:
+            for entry in fd_dir.iterdir():
+                try:
+                    target = os.readlink(entry)
+                except OSError:
+                    continue
+                if target.endswith(lock_suffix) or lock_suffix in target:
+                    return True
+        except OSError:
+            pass
+    else:
+        try:
+            proc = subprocess.run(
+                ["lsof", "-n", "-P", "-p", str(pid), "-Fn"],
+                capture_output=True,
+                text=True,
+                timeout=_PS_TIMEOUT_SEC,
+                check=False,
+            )
+            if proc.returncode == 0 and lock_suffix in proc.stdout:
+                return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    cmdline_bytes = _read_pid_cmdline(pid)
+    if not cmdline_bytes:
+        return False
+    cmdline_text = cmdline_bytes.replace(b"\x00", b" ").decode("utf-8", errors="replace")
+    return (
+        f"--conversation={conversation_id}" in cmdline_text
+        or f"--conversation {conversation_id}" in cmdline_text
+    )
 
 
 @dataclass(**DATACLASS_SLOTS)
@@ -308,6 +374,82 @@ class TmuxController:
                     window_name=resolved_window_name,
                     pane_id=resolved_pane_id,
                 )
+        return None
+
+    # Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0004
+    def find_pane_by_conversation_id(
+        self, conversation_id: str | None
+    ) -> PaneOrigin | None:
+        """Resolve the active tmux pane hosting *conversation_id*, if any.
+
+        Inspects live panes via ``tmux list-panes -a`` and checks attached
+        process file descriptors (``presence/<cid>.lock``) and command lines
+        (``--conversation=<cid>``). Deduplicates grouped sessions by preferring
+        the canonical non-hidden session.
+
+        Args:
+            conversation_id: Safe conversation identifier (validated before any
+                tmux or process lookup).
+
+        Returns:
+            Resolved ``PaneOrigin`` for the hosting pane, or ``None`` if invalid
+            or not hosted in any live tmux pane.
+
+        Usage Example:
+            >>> ctl.find_pane_by_conversation_id("../invalid") is None
+            True
+        """
+        if not is_valid_conversation_id(conversation_id):
+            return None
+        assert conversation_id is not None
+
+        res = self._run(
+            [
+                "list-panes",
+                "-a",
+                "-F",
+                "#{session_name}\t#{session_group}\t#{window_id}\t#{window_name}\t#{pane_id}\t#{pane_tty}\t#{pane_pid}",
+            ]
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+
+        # Deduplicate panes across grouped sessions, preferring visible canonical sessions.
+        by_pane: dict[str, tuple[str, str, str, str, str, str, int]] = {}
+        for line in res.stdout.splitlines():
+            parts = line.rstrip("\r\n").split("\t")
+            if len(parts) < 7:
+                continue
+            sess_name, sess_group, win_id, win_name, pane_id, pane_tty, pid_raw = (
+                p.strip() for p in parts[:7]
+            )
+            if not pane_id:
+                continue
+            pane_pid = int(pid_raw) if pid_raw.isdigit() else 0
+            cand = (sess_name, sess_group, win_id, win_name, pane_id, pane_tty, pane_pid)
+            existing = by_pane.get(pane_id)
+            if existing is None:
+                by_pane[pane_id] = cand
+                continue
+
+            existing_hidden = self.is_hidden_session(existing[0], "")
+            cand_hidden = self.is_hidden_session(sess_name, "")
+            existing_canonical = bool(existing[1] and existing[0] == existing[1])
+            cand_canonical = bool(sess_group and sess_name == sess_group)
+            if (existing_hidden and not cand_hidden) or (
+                existing_hidden == cand_hidden and cand_canonical and not existing_canonical
+            ):
+                by_pane[pane_id] = cand
+
+        for sess_name, _, win_id, win_name, pane_id, pane_tty, pane_pid in by_pane.values():
+            for pid in _pids_on_tty(pane_tty, pane_pid):
+                if _pid_matches_conversation(pid, conversation_id):
+                    return PaneOrigin(
+                        session=sess_name or None,
+                        window_id=win_id or None,
+                        window_name=win_name or None,
+                        pane_id=pane_id,
+                    )
         return None
 
     def set_viewer_open(self, is_open: bool, pane_id: str | None = None) -> None:

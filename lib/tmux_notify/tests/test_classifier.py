@@ -25,6 +25,7 @@ from tmux_notify.classifier import (
     rules_need_pane,
     rules_need_session,
     rules_need_window,
+    validate_delivery_tier,
 )
 from tmux_notify.config import (
     ClassifierConfig,
@@ -42,9 +43,10 @@ def test_stage1_prefix_rule_archives_gtd_inbox_title_and_message() -> None:
     )
     assert title_hit == IngestionDecision(
         archived=True,
+        is_read=False,
         tags=(),
         decided_by="rule:gtd-pulse",
-        classification="auto_archive",
+        classification="SILENT_ARCHIVE",
     )
 
     # Case-insensitive by default and resilient to ANSI SGR styling & leading whitespace.
@@ -122,9 +124,10 @@ def test_stage1_regex_title_regex_and_message_regex_matchers() -> None:
     )
     assert urgent == IngestionDecision(
         archived=False,
+        is_read=False,
         tags=("urgent",),
         decided_by="rule:approval-needed",
-        classification="urgent",
+        classification="NOTIFY_URGENT",
     )
 
     auth = evaluate_rules(
@@ -271,7 +274,11 @@ def test_stage2_disabled_classifier_returns_default_without_running() -> None:
     )
     assert called is False
     assert res == IngestionDecision(
-        archived=False, tags=(), decided_by="default", classification="normal"
+        archived=False,
+        is_read=False,
+        tags=(),
+        decided_by="default",
+        classification="NOTIFY_NORMAL",
     )
 
 
@@ -314,24 +321,25 @@ def test_stage2_prompt_and_argv_enforce_prompt_only_and_truncation() -> None:
 @pytest.mark.parametrize(
     ("raw_stdout", "expected"),
     [
-        ('{"structured_output": {"classification": "urgent"}}', "urgent"),
-        ('{"structured_output": {"classification": "NORMAL"}}', "normal"),
-        ('{"structured_output": "{\\"classification\\": \\"auto_archive\\"}"}', "auto_archive"),
-        ('{"classification": "urgent"}', "urgent"),
-        ('{"response": "{\\"classification\\": \\"normal\\"}"}', "normal"),
+        ('{"structured_output": {"classification": "NOTIFY_URGENT"}}', "NOTIFY_URGENT"),
+        ('{"structured_output": {"classification": "notify_normal"}}', "NOTIFY_NORMAL"),
+        ('{"structured_output": {"classification": "NOTIFY_READ"}}', "NOTIFY_READ"),
+        ('{"structured_output": "{\\"classification\\": \\"SILENT_ARCHIVE\\"}"}', "SILENT_ARCHIVE"),
+        ('{"classification": "NOTIFY_URGENT"}', "NOTIFY_URGENT"),
+        ('{"response": "{\\"classification\\": \\"NOTIFY_NORMAL\\"}"}', "NOTIFY_NORMAL"),
         (
-            '{"status": "SUCCESS", "response": "```json\\n{\\"classification\\": \\"urgent\\"}\\n```"}',
-            "urgent",
+            '{"status": "SUCCESS", "response": "```json\\n{\\"classification\\": \\"NOTIFY_URGENT\\"}\\n```"}',
+            "NOTIFY_URGENT",
         ),
-        ('```json\n{"classification": "auto_archive"}\n```', "auto_archive"),
-        ('noise log line\n{"structured_output": {"classification": "urgent"}}\n', "urgent"),
-        ('{"status": "ERROR", "error": "print_timeout", "response": "auto_archive"}', None),
+        ('```json\n{"classification": "SILENT_ARCHIVE"}\n```', "SILENT_ARCHIVE"),
+        ('noise log line\n{"structured_output": {"classification": "NOTIFY_URGENT"}}\n', "NOTIFY_URGENT"),
+        ('{"status": "ERROR", "error": "print_timeout", "response": "SILENT_ARCHIVE"}', None),
         (
-            '{"status": "SUCCESS", "finished_reason": "print_timeout", "response": "auto_archive"}',
+            '{"status": "SUCCESS", "finished_reason": "print_timeout", "response": "SILENT_ARCHIVE"}',
             None,
         ),
         (
-            '{"error": "quota", "structured_output": {"classification": "auto_archive"}}',
+            '{"error": "quota", "structured_output": {"classification": "SILENT_ARCHIVE"}}',
             None,
         ),
         ("", None),
@@ -358,44 +366,48 @@ def test_stage2_classifier_maps_urgent_normal_and_auto_archive_responses() -> No
     ctx = NotificationContext(title="Agent", message="Need your approval to proceed")
     cfg = ClassifierConfig(enabled=True, timeout_secs=3.0)
 
-    res_urgent = classify_with_flash_lite(ctx, cfg, runner=_make_runner("urgent"))
+    res_urgent = classify_with_flash_lite(ctx, cfg, runner=_make_runner("NOTIFY_URGENT"))
     assert res_urgent == IngestionDecision(
         archived=False,
+        is_read=False,
         tags=("urgent",),
         decided_by="classifier",
-        classification="urgent",
+        classification="NOTIFY_URGENT",
     )
     assert seen[-1][1] == tempfile.gettempdir()
     assert seen[-1][2] == 3.0
 
-    res_normal = classify_with_flash_lite(ctx, cfg, runner=_make_runner("normal"))
+    res_normal = classify_with_flash_lite(ctx, cfg, runner=_make_runner("NOTIFY_NORMAL"))
     assert res_normal == IngestionDecision(
         archived=False,
+        is_read=False,
         tags=(),
         decided_by="classifier",
-        classification="normal",
+        classification="NOTIFY_NORMAL",
     )
 
-    res_archive = classify_with_flash_lite(ctx, cfg, runner=_make_runner("auto_archive"))
+    res_archive = classify_with_flash_lite(ctx, cfg, runner=_make_runner("SILENT_ARCHIVE"))
     assert res_archive == IngestionDecision(
         archived=True,
+        is_read=False,
         tags=(),
         decided_by="classifier",
-        classification="auto_archive",
+        classification="SILENT_ARCHIVE",
     )
 
-    # auto_archive_enabled=False downgrades LLM auto_archive to normal unread.
+    # auto_archive_enabled=False downgrades LLM SILENT_ARCHIVE to NOTIFY_NORMAL unread.
     cfg_no_arch = ClassifierConfig(
         enabled=True, timeout_secs=3.0, auto_archive_enabled=False
     )
     res_downgraded = classify_with_flash_lite(
-        ctx, cfg_no_arch, runner=_make_runner("auto_archive")
+        ctx, cfg_no_arch, runner=_make_runner("SILENT_ARCHIVE")
     )
     assert res_downgraded == IngestionDecision(
         archived=False,
+        is_read=False,
         tags=(),
         decided_by="classifier",
-        classification="normal",
+        classification="NOTIFY_NORMAL",
     )
 
 
@@ -410,7 +422,11 @@ def test_stage2_fail_soft_on_timeout_nonzero_bad_json_and_missing_binary(
 
     res_to = classify_with_flash_lite(ctx, cfg, runner=_timeout_runner)
     assert res_to == IngestionDecision(
-        archived=False, tags=(), decided_by="fallback", classification="normal"
+        archived=False,
+        is_read=False,
+        tags=(),
+        decided_by="fallback",
+        classification="NOTIFY_NORMAL",
     )
     assert "timed out" in capsys.readouterr().err.lower()
 
@@ -453,12 +469,19 @@ def test_stage2_real_subprocess_timeout_terminates_process_group_and_fails_soft(
     )
     elapsed = time.monotonic() - t0
     assert res == IngestionDecision(
-        archived=False, tags=(), decided_by="fallback", classification="normal"
+        archived=False,
+        is_read=False,
+        tags=(),
+        decided_by="fallback",
+        classification="NOTIFY_NORMAL",
     )
     assert elapsed < 2.0
     assert "timed out" in capsys.readouterr().err.lower()
 
 
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0002
+# Verifies: docs/openspec/specs/agent-notification-filter/spec.md#req-0002 NotificationRouter.classify/provides[2]@b851e045 positive
+# Verifies: docs/openspec/specs/agent-notification-filter/spec.md#req-0002 NotificationRouter.classify/provides[3]@7c9cf671 positive
 def test_decide_ingestion_short_circuits_stage2_when_stage1_matches(
     tmp_path: Path,
 ) -> None:
@@ -479,7 +502,7 @@ def test_decide_ingestion_short_circuits_stage2_when_stage1_matches(
     def _fake_runner(argv, cwd, timeout):
         nonlocal stage2_calls
         stage2_calls += 1
-        return (0, '{"structured_output": {"classification": "urgent"}}', "")
+        return (0, '{"structured_output": {"classification": "NOTIFY_URGENT"}}', "")
 
     # Stage 1 decisive match -> Stage 2 MUST NOT run.
     dec1 = decide_ingestion(
@@ -506,7 +529,7 @@ def test_decide_ingestion_short_circuits_stage2_when_stage1_matches(
     def _archive_runner(*_args):
         nonlocal stage2_calls
         stage2_calls += 1
-        return (0, '{"structured_output": {"classification": "auto_archive"}}', "")
+        return (0, '{"structured_output": {"classification": "SILENT_ARCHIVE"}}', "")
 
     dec3 = decide_ingestion(
         NotificationContext(title="Cron", message="Ping check"),
@@ -516,8 +539,80 @@ def test_decide_ingestion_short_circuits_stage2_when_stage1_matches(
     )
     assert dec3 == IngestionDecision(
         archived=False,
+        is_read=False,
         tags=(),
         decided_by="explicit_tag",
-        classification="urgent",
+        classification="NOTIFY_URGENT",
     )
     assert stage2_calls == 1
+
+
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0002
+# Verifies: docs/openspec/specs/agent-notification-filter/spec.md#req-0002 NotificationRouter.classify/provides[1]@a7ca6ddc positive
+# Verifies: docs/openspec/specs/agent-notification-filter/spec.md#req-0002 NotificationRouter.classify/provides[4]@1aca7887 positive
+def test_four_tier_classification_prompt_transcript_and_precedence() -> None:
+    prompt = build_classifier_prompt(
+        NotificationContext(
+            title="Jetski Run Completed",
+            message="Workspace [ws]: done",
+            transcript_excerpt="[MODEL] Waiting for S10 presubmit to finish.",
+        )
+    )
+    assert "SILENT_ARCHIVE" in prompt
+    assert "NOTIFY_READ" in prompt
+    assert "NOTIFY_NORMAL" in prompt
+    assert "NOTIFY_URGENT" in prompt
+    assert "<conversation_tail>" in prompt
+    assert "Waiting for S10 presubmit to finish." in prompt
+
+    # Stage 1 action="read" maps directly to NOTIFY_READ without invoking model.
+    read_rule = (FilterRule(name="ambiguous-read", prefix="sync:", action="read"),)
+    hit = evaluate_rules(
+        NotificationContext(title="sync: minor update", message="done"), read_rule
+    )
+    assert hit == IngestionDecision(
+        archived=False,
+        is_read=True,
+        tags=(),
+        decided_by="rule:ambiguous-read",
+        classification="NOTIFY_READ",
+    )
+
+    # Stage 2 returns all four canonical labels cleanly.
+    cfg = ClassifierConfig(enabled=True, timeout_secs=3.0)
+    for label, exp_arch, exp_read, exp_tags in (
+        ("SILENT_ARCHIVE", True, False, ()),
+        ("NOTIFY_READ", False, True, ()),
+        ("NOTIFY_NORMAL", False, False, ()),
+        ("NOTIFY_URGENT", False, False, ("urgent",)),
+    ):
+        res = classify_with_flash_lite(
+            NotificationContext(title="T", message="M"),
+            cfg,
+            runner=lambda *_a, _lbl=label: (
+                0,
+                json.dumps({"structured_output": {"classification": _lbl}}),
+                "",
+            ),
+        )
+        assert res.classification == label
+        assert res.archived is exp_arch
+        assert res.is_read is exp_read
+        assert res.tags == exp_tags
+
+    # Failure fails soft to NOTIFY_NORMAL.
+    fallback = classify_with_flash_lite(
+        NotificationContext(title="T", message="M"),
+        cfg,
+        runner=lambda *_a: (1, "", "boom"),
+    )
+    assert fallback.classification == "NOTIFY_NORMAL"
+    assert fallback.archived is False
+    assert fallback.is_read is False
+
+
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0003
+# Verifies: docs/openspec/specs/agent-notification-filter/spec.md#req-0003 NotificationRouter.deliver/requires[1]@e0740869 negative
+def test_validate_delivery_tier_rejects_unknown_tier() -> None:
+    with pytest.raises(ValueError, match="Unsupported notification delivery tier"):
+        validate_delivery_tier("INVALID_TIER")

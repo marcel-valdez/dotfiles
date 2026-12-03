@@ -231,6 +231,7 @@ class NotificationStore:
 
         return archived_cnt, pruned_cnt
 
+    # Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0003
     def insert(
         self,
         title: str,
@@ -239,6 +240,7 @@ class NotificationStore:
         source_session: str | None = None,
         now: float | None = None,
         *,
+        is_read: bool = False,
         is_archived: bool = False,
         tags: Sequence[str] = (),
     ) -> Notification:
@@ -250,6 +252,9 @@ class NotificationStore:
             source_pane: Optional originating tmux pane ID (e.g. ``"%12"``).
             source_session: Optional originating tmux session name.
             now: Optional epoch timestamp override for deterministic tests.
+            is_read: When ``True``, inserts the notification already marked
+                read (``is_read=1``, ``read_at=now``) so it appears in active
+                history without incrementing unread badges.
             is_archived: When ``True``, inserts the notification already
                 archived (``is_archived=1``, ``archived_at=now``) so it stays
                 in history without incrementing unread counts.
@@ -266,6 +271,8 @@ class NotificationStore:
         ts = _resolve_now(now)
         clean_title = sanitize_title(title) or "NOTIFICATION"
         clean_message = sanitize_text(message)
+        read_int = 1 if is_read else 0
+        read_at = ts if is_read else None
         archived_int = 1 if is_archived else 0
         archived_at = ts if is_archived else None
         tags_str = _serialize_tags(tags)
@@ -275,9 +282,9 @@ class NotificationStore:
                 """
                 INSERT INTO notifications (
                     created_at, title, message, source_pane, source_session,
-                    is_archived, archived_at, tags
+                    is_read, read_at, is_archived, archived_at, tags
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ts,
@@ -285,6 +292,8 @@ class NotificationStore:
                     clean_message,
                     source_pane,
                     source_session,
+                    read_int,
+                    read_at,
                     archived_int,
                     archived_at,
                     tags_str,

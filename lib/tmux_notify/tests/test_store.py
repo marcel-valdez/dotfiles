@@ -344,3 +344,26 @@ def test_urgent_sort_priority_and_exact_urgent_badge_counts(tmp_path: Path) -> N
     # Marking the unread urgent item read drops urgent_count to 0 immediately.
     store.mark_read(u_urgent.id, now=1055.0)
     assert store.badge_counts(now=1060.0) == (1, 0)
+
+
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0003
+def test_insert_pre_read_keeps_active_without_incrementing_unread_badges(
+    tmp_path: Path,
+) -> None:
+    store = NotificationStore(tmp_path / "preread.db", RetentionConfig(24, 90, 2000))
+    unread = store.insert("Unread", "Needs review", now=1000.0)
+    preread = store.insert(
+        "Ambiguous",
+        "Uncertain step",
+        source_pane="%9",
+        now=1010.0,
+        is_read=True,
+    )
+
+    assert preread.is_read is True
+    assert preread.read_at == 1010.0
+    assert preread.is_archived is False
+    assert preread.source_pane == "%9"
+    assert store.badge_counts(now=1020.0) == (1, 0)
+    active = store.list_active(now=1020.0)
+    assert [n.id for n in active] == [unread.id, preread.id]

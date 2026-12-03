@@ -736,13 +736,16 @@ class NotificationViewerApp(App[None]):
                 self._close_viewer()
             return
 
+        # Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0003
         new_set = {item.id for item in new_queue}
-        new_arrival = any(item.id not in prev_set for item in new_queue)
+        new_unread_arrival = any(
+            item.id not in prev_set and not item.is_read for item in new_queue
+        )
         current_missing = prev_id is None or prev_id not in new_set
 
         scroll_top = False
         if current_missing:
-            if new_arrival and not self.paging:
+            if new_unread_arrival and not self.paging:
                 self.current_id = new_queue[0].id
             else:
                 nearest_idx = min(prev_pos, len(new_queue) - 1)
@@ -751,7 +754,7 @@ class NotificationViewerApp(App[None]):
                 self._collapse_pager_state(jump_to_latest=False)
             self.pending_jump_to_latest = False
             scroll_top = True
-        elif new_arrival:
+        elif new_unread_arrival:
             if self.paging:
                 self.pending_jump_to_latest = True
             else:

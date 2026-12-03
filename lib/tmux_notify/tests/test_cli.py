@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -400,9 +401,9 @@ def test_cli_stage2_classifier_integration_and_tag_validation_errors(
     fake_cli.write_text(
         "#!/bin/sh\n"
         'case "$*" in\n'
-        '  *"BLOCKED_APPROVAL"*) printf \'{"structured_output":{"classification":"urgent"}}\\n\' ;;\n'
-        '  *"LOW_SIGNAL_PULSE"*) printf \'{"structured_output":{"classification":"auto_archive"}}\\n\' ;;\n'
-        '  *) printf \'{"structured_output":{"classification":"normal"}}\\n\' ;;\n'
+        '  *"BLOCKED_APPROVAL"*) printf \'{"structured_output":{"classification":"NOTIFY_URGENT"}}\\n\' ;;\n'
+        '  *"LOW_SIGNAL_PULSE"*) printf \'{"structured_output":{"classification":"SILENT_ARCHIVE"}}\\n\' ;;\n'
+        '  *) printf \'{"structured_output":{"classification":"NOTIFY_NORMAL"}}\\n\' ;;\n'
         "esac\n",
         encoding="utf-8",
     )
@@ -456,7 +457,7 @@ def test_cli_pane_rule_resolves_pane_from_session_and_explicit_urgent_skips_stag
     db_path = _setup_isolated_env(monkeypatch, tmp_path)
     boom_cli = tmp_path / "boom_cli.sh"
     boom_cli.write_text(
-        '#!/bin/sh\nprintf \'{"structured_output":{"classification":"auto_archive"}}\\n\'\n',
+        '#!/bin/sh\nprintf \'{"structured_output":{"classification":"SILENT_ARCHIVE"}}\\n\'\n',
         encoding="utf-8",
     )
     os.chmod(boom_cli, 0o700)
@@ -505,3 +506,293 @@ def test_cli_pane_rule_resolves_pane_from_session_and_explicit_urgent_skips_stag
     assert active[0].title == "Cron"
     assert active[0].is_urgent is True
     assert active[0].is_archived is False
+
+
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0003
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0004
+# Verifies: docs/openspec/specs/agent-notification-filter/spec.md#req-0003 NotificationRouter.deliver/provides[1]@d56d9eb8 positive
+# Verifies: docs/openspec/specs/agent-notification-filter/spec.md#req-0003 NotificationRouter.deliver/provides[2]@3414f7d0 positive
+# Verifies: docs/openspec/specs/agent-notification-filter/spec.md#req-0003 NotificationRouter.deliver/provides[3]@7d09e72a positive
+# Verifies: docs/openspec/specs/agent-notification-filter/spec.md#req-0003 NotificationRouter.deliver/provides[4]@e69ce201 positive
+# Verifies: docs/openspec/specs/agent-notification-filter/spec.md#req-0003 NotificationRouter.deliver/provides[5]@325d22fa positive
+# Verifies: docs/openspec/specs/agent-notification-filter/spec.md#req-0003 NotificationRouter.deliver/provides[6]@780f3660 positive
+# Verifies: docs/openspec/specs/agent-notification-filter/spec.md#req-0003 NotificationRouter/rules[1]@a34d80fa positive
+# Verifies: docs/openspec/specs/agent-notification-filter/spec.md#req-0003 NotificationRouter/rules[2]@8ec2a661 positive
+# Verifies: docs/openspec/specs/agent-notification-filter/spec.md#req-0003 NotificationRouter/rules[3]@8fdb42f2 positive
+def test_cli_four_tier_delivery_emit_decision_and_router_invariants(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+
+    db_path = _setup_isolated_env(monkeypatch, tmp_path)
+    monkeypatch.delenv("TMUX_PANE", raising=False)
+    transcript = tmp_path / "conv_transcript.jsonl"
+    transcript.write_text(
+        json.dumps(
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "TRANSCRIPT_YIELD_MARKER waiting for presubmit",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    context_file = tmp_path / "final_output.txt"
+    context_file.write_text("CONTEXT_UNCERTAIN_MARKER", encoding="utf-8")
+
+    fake_cli = tmp_path / "fake_four_tier.sh"
+    fake_cli.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        '  *"TRANSCRIPT_YIELD_MARKER"*) printf \'{"structured_output":{"classification":"SILENT_ARCHIVE"}}\\n\' ;;\n'
+        '  *"CONTEXT_UNCERTAIN_MARKER"*) printf \'{"structured_output":{"classification":"NOTIFY_READ"}}\\n\' ;;\n'
+        '  *"URGENT_CASE"*) printf \'{"structured_output":{"classification":"NOTIFY_URGENT"}}\\n\' ;;\n'
+        '  *) printf \'{"structured_output":{"classification":"NOTIFY_NORMAL"}}\\n\' ;;\n'
+        "esac\n",
+        encoding="utf-8",
+    )
+    os.chmod(fake_cli, 0o700)
+
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        "[classifier]\n"
+        "enabled = true\n"
+        f'cli_bin = "{fake_cli}"\n'
+        "timeout_secs = 3.0\n",
+        encoding="utf-8",
+    )
+
+    ctl = MagicMock()
+    ctl.get_pane_origin.return_value = None
+    ctl.find_pane_by_conversation_id.return_value = None
+    monkeypatch.setattr("tmux_notify.cli.TmuxController", lambda cfg: ctl)
+
+    cfg = load_config()
+    store = NotificationStore(db_path, cfg.retention)
+    outcomes: list[dict[str, object]] = []
+
+    def _assert_router_invariants(
+        prev_count: int, expected_tier: str, payload: dict[str, object], opened: bool
+    ) -> None:
+        all_rows = store.list_all()
+        assert len(all_rows) == prev_count + 1
+        assert payload["classification"] == expected_tier
+        outcomes.append({**payload, "opened_viewer": opened})
+        for entry in outcomes:
+            tier = entry["classification"]
+            if tier in ("SILENT_ARCHIVE", "NOTIFY_READ"):
+                assert entry["opened_viewer"] is False
+                assert entry["external_allowed"] is False
+            if tier == "SILENT_ARCHIVE":
+                assert entry["archived"] is True
+            if tier == "NOTIFY_READ":
+                assert entry["archived"] is False
+                assert entry["is_read"] is True
+
+    # 1. SILENT_ARCHIVE driven by transcript tail.
+    assert (
+        main(
+            [
+                "--emit-decision",
+                "--transcript-path",
+                str(transcript),
+                "--",
+                "Jetski Run Completed",
+                "Workspace [ws]: done",
+            ]
+        )
+        == 0
+    )
+    out1 = json.loads(capsys.readouterr().out.strip())
+    assert ctl.open_or_signal_viewer.call_count == 0
+    assert ctl.signal_live_viewers.call_count == 0
+    assert ctl.sync_unread_badge.call_count == 0
+    _assert_router_invariants(0, "SILENT_ARCHIVE", out1, opened=False)
+
+    # 2. NOTIFY_READ driven by --context-file: marks read, silent reload only, no open.
+    ctl.reset_mock()
+    assert (
+        main(
+            [
+                "--emit-decision",
+                "--context-file",
+                str(context_file),
+                "--",
+                "Jetski Run Completed",
+                "Workspace [ws]: maybe done",
+            ]
+        )
+        == 0
+    )
+    out2 = json.loads(capsys.readouterr().out.strip())
+    assert out2["is_read"] is True
+    assert out2["archived"] is False
+    assert out2["external_allowed"] is False
+    ctl.open_or_signal_viewer.assert_not_called()
+    ctl.sync_unread_badge.assert_not_called()
+    ctl.signal_live_viewers.assert_called_once()
+    _assert_router_invariants(1, "NOTIFY_READ", out2, opened=False)
+
+    # 3. NOTIFY_NORMAL: unread, badge synced, viewer opened, external allowed.
+    ctl.reset_mock()
+    assert main(["--emit-decision", "--", "Done", "Ready for next prompt"]) == 0
+    out3 = json.loads(capsys.readouterr().out.strip())
+    assert out3["archived"] is False
+    assert out3["is_read"] is False
+    assert out3["tags"] == []
+    assert out3["external_allowed"] is True
+    ctl.sync_unread_badge.assert_called_with(1)
+    ctl.open_or_signal_viewer.assert_called_once()
+    _assert_router_invariants(2, "NOTIFY_NORMAL", out3, opened=True)
+
+    # 4. NOTIFY_URGENT: unread + urgent tag, badges synced, viewer opened, external allowed.
+    ctl.reset_mock()
+    assert main(["--emit-decision", "--", "Alert", "URGENT_CASE"]) == 0
+    out4 = json.loads(capsys.readouterr().out.strip())
+    assert out4["archived"] is False
+    assert out4["is_read"] is False
+    assert "urgent" in out4["tags"]
+    assert out4["external_allowed"] is True
+    ctl.sync_unread_badge.assert_called_with(2)
+    ctl.sync_urgent_badge.assert_called_with(1)
+    ctl.open_or_signal_viewer.assert_called_once()
+    _assert_router_invariants(3, "NOTIFY_URGENT", out4, opened=True)
+
+
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0004
+# Verifies: docs/openspec/specs/agent-notification-filter/spec.md#req-0004 OriginPaneResolver.resolve/provides[1]@7b8d4068 positive
+# Verifies: docs/openspec/specs/agent-notification-filter/spec.md#req-0004 OriginPaneResolver.resolve/provides[2]@37c9db22 positive
+# Verifies: docs/openspec/specs/agent-notification-filter/spec.md#req-0004 OriginPaneResolver.resolve/provides[3]@0c4930d2 positive
+def test_cli_origin_pane_short_circuits_and_persists_resolved_pane(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+
+    db_path = _setup_isolated_env(monkeypatch, tmp_path)
+    monkeypatch.delenv("TMUX_PANE", raising=False)
+    root_cid = "11111111-2222-3333-4444-555555555555"
+    child_cid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+    ctl = MagicMock()
+    ctl.find_pane_by_conversation_id.side_effect = lambda cid: (
+        PaneOrigin(session="work", window_id="@2", window_name="agent", pane_id="%88")
+        if cid == root_cid
+        else None
+    )
+    monkeypatch.setattr("tmux_notify.cli.TmuxController", lambda cfg: ctl)
+
+    # 1. Explicit --select-pane short-circuits: find_pane_by_conversation_id MUST NOT run.
+    assert (
+        main(
+            [
+                "--select-pane",
+                "%12",
+                "--root-conversation-id",
+                root_cid,
+                "--conversation-id",
+                child_cid,
+                "--emit-decision",
+                "--",
+                "ExplicitPane",
+                "Done",
+            ]
+        )
+        == 0
+    )
+    out1 = json.loads(capsys.readouterr().out.strip())
+    assert out1["source_pane"] == "%12"
+    ctl.find_pane_by_conversation_id.assert_not_called()
+
+    # 2. Missing --select-pane resolves via --root-conversation-id and persists into SQLite.
+    ctl.reset_mock()
+    assert (
+        main(
+            [
+                "--root-conversation-id",
+                root_cid,
+                "--conversation-id",
+                child_cid,
+                "--emit-decision",
+                "--",
+                "ResolvedPane",
+                "Subagent approval",
+            ]
+        )
+        == 0
+    )
+    out2 = json.loads(capsys.readouterr().out.strip())
+    assert out2["source_pane"] == "%88"
+    assert out2["source_session"] == "work"
+    ctl.find_pane_by_conversation_id.assert_called_once_with(root_cid)
+
+    # 3. Malformed root/conv IDs skip conversation lookup completely and fall back to $TMUX_PANE.
+    ctl.reset_mock()
+    monkeypatch.setenv("TMUX_PANE", "%55")
+    assert (
+        main(
+            [
+                "--root-conversation-id",
+                "../evil",
+                "--conversation-id",
+                "bad;id",
+                "--emit-decision",
+                "--",
+                "AmbientPane",
+                "Fallback",
+            ]
+        )
+        == 0
+    )
+    out3 = json.loads(capsys.readouterr().out.strip())
+    assert out3["source_pane"] == "%55"
+    ctl.find_pane_by_conversation_id.assert_not_called()
+
+    cfg = load_config()
+    store = NotificationStore(db_path, cfg.retention)
+    by_title = {row.title: row for row in store.list_all()}
+    assert by_title["ExplicitPane"].source_pane == "%12"
+    assert by_title["ResolvedPane"].source_pane == "%88"
+    assert by_title["ResolvedPane"].source_session == "work"
+    assert by_title["AmbientPane"].source_pane == "%55"
+
+
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0003
+def test_stage1_keep_rule_with_explicit_urgent_tag_reconciles_to_notify_urgent(
+    monkeypatch, tmp_path: Path, capsys
+) -> None:
+    db_path = tmp_path / "notifications.db"
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        "[[rules]]\n"
+        'name = "keep-deploy"\n'
+        'prefix = "Deploy"\n'
+        'action = "keep"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TMUX_NOTIFY_DB", str(db_path))
+    monkeypatch.setenv("TMUX_NOTIFY_CONFIG", str(cfg_path))
+    monkeypatch.setenv("TMUX_PANE", "%10")
+    monkeypatch.setattr("tmux_notify.cli.TmuxController", lambda cfg: MagicMock())
+
+    assert (
+        main(["--tag", "urgent", "--emit-decision", "--", "Deploy", "Approve prod"])
+        == 0
+    )
+    out = json.loads(capsys.readouterr().out.strip())
+    assert out["classification"] == "NOTIFY_URGENT"
+    assert out["external_allowed"] is True
+    assert "urgent" in out["tags"]
+
+    store = NotificationStore(db_path, load_config().retention)
+    rows = store.list_all()
+    assert len(rows) == 1
+    assert rows[0].is_urgent is True
+    assert rows[0].is_read is False
+    assert rows[0].is_archived is False

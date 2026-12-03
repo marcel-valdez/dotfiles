@@ -19,7 +19,8 @@ if TYPE_CHECKING:
 VALID_POSITIONS: frozenset[str] = frozenset(
     {"top-right", "top-left", "bottom-right", "bottom-left", "centre"}
 )
-VALID_RULE_ACTIONS: frozenset[str] = frozenset({"keep", "archive"})
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0002
+VALID_RULE_ACTIONS: frozenset[str] = frozenset({"keep", "archive", "read"})
 
 DEFAULT_CLASSIFIER_CLI_BIN = "/google/bin/releases/jetski-devs/tools/cli"
 DEFAULT_CLASSIFIER_MODEL = "gemini-3.5-flash-lite"
@@ -88,9 +89,9 @@ class FilterRule:
     """Deterministic Stage 1 ingestion rule loaded from ``[[rules]]`` TOML entries.
 
     All configured matcher fields on a rule are combined with logical AND.
-    When a notification matches, the rule's ``action`` (``"archive"`` or
-    ``"keep"``) and ``tags`` (e.g. ``("urgent",)``) are applied immediately
-    without invoking the Stage 2 LLM classifier.
+    When a notification matches, the rule's ``action`` (``"archive"``,
+    ``"read"``, or ``"keep"``) and ``tags`` (e.g. ``("urgent",)``) are applied
+    immediately without invoking the Stage 2 LLM classifier.
 
     Usage Example:
         >>> rule = FilterRule(name="gtd-pulse", prefix="gtd-inbox", action="archive")
@@ -137,6 +138,10 @@ class ClassifierConfig:
     timeout_secs: float = 4.0
     max_input_chars: int = 1200
     auto_archive_enabled: bool = True
+    transcript_tail_bytes: int = 262144
+    transcript_max_messages: int = 8
+    transcript_max_chars: int = 3000
+    transcript_path_templates: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, **DATACLASS_SLOTS)
@@ -573,6 +578,7 @@ def _parse_rules(data: Mapping[str, Any]) -> tuple[FilterRule, ...]:
     return tuple(parsed_rules)
 
 
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0002
 def _parse_classifier(data: Mapping[str, Any], env: Mapping[str, str]) -> ClassifierConfig:
     """Parse and validate Stage 2 ``[classifier]`` TOML settings."""
     cls_sec = _get_section(data, "classifier")
@@ -600,6 +606,29 @@ def _parse_classifier(data: Mapping[str, Any], env: Mapping[str, str]) -> Classi
             cls_sec,
             "auto_archive_enabled",
             cls_def.auto_archive_enabled,
+        ),
+        transcript_tail_bytes=_read_int(
+            cls_sec,
+            "transcript_tail_bytes",
+            cls_def.transcript_tail_bytes,
+            minimum=1024,
+        ),
+        transcript_max_messages=_read_int(
+            cls_sec,
+            "transcript_max_messages",
+            cls_def.transcript_max_messages,
+            minimum=1,
+        ),
+        transcript_max_chars=_read_int(
+            cls_sec,
+            "transcript_max_chars",
+            cls_def.transcript_max_chars,
+            minimum=128,
+        ),
+        transcript_path_templates=_read_prefix_tuple(
+            cls_sec,
+            "transcript_path_templates",
+            cls_def.transcript_path_templates,
         ),
     )
 

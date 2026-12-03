@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 import re
@@ -12,16 +13,27 @@ import sys
 
 from tmux_notify._compat import DATACLASS_SLOTS
 from tmux_notify.classifier import (
+    IngestionDecision,
     NotificationContext,
-    decide_ingestion,
+    TIER_NOTIFY_NORMAL,
+    TIER_NOTIFY_READ,
+    TIER_NOTIFY_URGENT,
+    TIER_SILENT_ARCHIVE,
+    classify_with_flash_lite,
+    evaluate_rules,
     rules_need_origin,
     rules_need_pane,
     rules_need_session,
     rules_need_window,
+    validate_delivery_tier,
 )
 from tmux_notify.config import load_config, normalize_tags
 from tmux_notify.store import NotificationStore
 from tmux_notify.tmux_ctl import PaneOrigin, TmuxController
+from tmux_notify.transcript import (
+    is_valid_conversation_id,
+    load_recent_conversation_context,
+)
 
 _DEFAULT_PREVIEW_COLS = 80
 _CONTROL_MODES: dict[str, str] = {
@@ -48,6 +60,11 @@ class _ParsedArgs:
     session: str | None
     window: str | None
     tags: tuple[str, ...]
+    conversation_id: str | None
+    root_conversation_id: str | None
+    transcript_path: str | None
+    context_file: str | None
+    emit_decision: bool
     positional: list[str]
 
 
@@ -100,6 +117,11 @@ def _parse_args(argv: Sequence[str]) -> _ParsedArgs | int:
     session: str | None = None
     window: str | None = None
     raw_tags: list[str] = []
+    conversation_id: str | None = None
+    root_conversation_id: str | None = None
+    transcript_path: str | None = None
+    context_file: str | None = None
+    emit_decision = False
     positional: list[str] = []
 
     i = 0
@@ -192,6 +214,63 @@ def _parse_args(argv: Sequence[str]) -> _ParsedArgs | int:
             i += 1
             continue
 
+        if arg == "--conversation-id":
+            if i + 1 >= n:
+                sys.stderr.write("tmux-notify: --conversation-id requires an ID\n")
+                return 2
+            conversation_id = argv[i + 1]
+            i += 2
+            continue
+
+        if arg.startswith("--conversation-id="):
+            conversation_id = arg.split("=", 1)[1]
+            i += 1
+            continue
+
+        if arg == "--root-conversation-id":
+            if i + 1 >= n:
+                sys.stderr.write("tmux-notify: --root-conversation-id requires an ID\n")
+                return 2
+            root_conversation_id = argv[i + 1]
+            i += 2
+            continue
+
+        if arg.startswith("--root-conversation-id="):
+            root_conversation_id = arg.split("=", 1)[1]
+            i += 1
+            continue
+
+        if arg == "--transcript-path":
+            if i + 1 >= n:
+                sys.stderr.write("tmux-notify: --transcript-path requires a path\n")
+                return 2
+            transcript_path = argv[i + 1]
+            i += 2
+            continue
+
+        if arg.startswith("--transcript-path="):
+            transcript_path = arg.split("=", 1)[1]
+            i += 1
+            continue
+
+        if arg == "--context-file":
+            if i + 1 >= n:
+                sys.stderr.write("tmux-notify: --context-file requires a path\n")
+                return 2
+            context_file = argv[i + 1]
+            i += 2
+            continue
+
+        if arg.startswith("--context-file="):
+            context_file = arg.split("=", 1)[1]
+            i += 1
+            continue
+
+        if arg == "--emit-decision":
+            emit_decision = True
+            i += 1
+            continue
+
         positional.extend(argv[i:])
         break
 
@@ -217,6 +296,11 @@ def _parse_args(argv: Sequence[str]) -> _ParsedArgs | int:
         session=session,
         window=window,
         tags=normalize_tags(raw_tags),
+        conversation_id=conversation_id,
+        root_conversation_id=root_conversation_id,
+        transcript_path=transcript_path,
+        context_file=context_file,
+        emit_decision=emit_decision,
         positional=positional,
     )
 
@@ -284,6 +368,69 @@ def _handle_delete_ids(
     return 0
 
 
+def _read_context_file(raw_path: str | None, max_chars: int) -> str | None:
+    if not raw_path:
+        return None
+    try:
+        path = Path(raw_path)
+        if not path.is_file():
+            return None
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read(max(1, max_chars * 2))
+        stripped = text.strip()
+        return stripped or None
+    except OSError:
+        return None
+
+
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0004
+def _resolve_origin_by_conversation(
+    tmux_ctl: TmuxController,
+    *,
+    root_conversation_id: str | None,
+    conversation_id: str | None,
+) -> PaneOrigin | None:
+    """Resolve tmux origin pane preferring root_conversation_id over conversation_id."""
+    candidates: list[str] = []
+    if is_valid_conversation_id(root_conversation_id):
+        assert root_conversation_id is not None
+        candidates.append(root_conversation_id)
+    if (
+        is_valid_conversation_id(conversation_id)
+        and conversation_id not in candidates
+    ):
+        assert conversation_id is not None
+        candidates.append(conversation_id)
+    for cid in candidates:
+        found = tmux_ctl.find_pane_by_conversation_id(cid)
+        if isinstance(found, PaneOrigin) and found.pane_id:
+            return found
+    return None
+
+
+def _emit_decision_json(
+    decision: IngestionDecision,
+    *,
+    tags: tuple[str, ...],
+    source_pane: str | None,
+    source_session: str | None,
+) -> None:
+    payload = {
+        "classification": decision.classification,
+        "archived": decision.archived,
+        "is_read": decision.is_read,
+        "external_allowed": decision.external_allowed,
+        "tags": list(tags),
+        "decided_by": decision.decided_by,
+        "source_pane": source_pane,
+        "source_session": source_session,
+    }
+    sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
+
+
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0002
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0003
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0004
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for notification ingestion and viewer/history control."""
     raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -384,17 +531,34 @@ def main(argv: list[str] | None = None) -> int:
     source_pane = parsed.select_pane or None
     source_session = parsed.session or None
 
-    # Resolve tmux origin coordinates only when Stage 1 rules or Stage 2
-    # classification inspect them, keeping the default ingestion path zero-fork.
+    # Strict short-circuit origin-pane resolution:
+    # 1. Explicit --select-pane -> keep directly (skip conversation pane scan).
+    # 2. Missing --select-pane -> look up root_conversation_id then conversation_id.
+    # 3. Fallback -> ambient $TMUX_PANE (when --session is not redirecting elsewhere).
     origin: PaneOrigin | None = None
+    if source_pane is None and (parsed.root_conversation_id or parsed.conversation_id):
+        origin = _resolve_origin_by_conversation(
+            tmux_ctl,
+            root_conversation_id=parsed.root_conversation_id,
+            conversation_id=parsed.conversation_id,
+        )
+
     pane_hint = (
         source_pane
         if source_pane is not None
-        else (None if source_session is not None else (os.environ.get("TMUX_PANE") or None))
+        else (
+            origin.pane_id
+            if origin is not None and origin.pane_id
+            else (
+                None
+                if source_session is not None
+                else (os.environ.get("TMUX_PANE") or None)
+            )
+        )
     )
     classifier_may_run = cfg.classifier.enabled and "urgent" not in parsed.tags
     needs_origin = (bool(cfg.rules) and rules_need_origin(cfg.rules)) or classifier_may_run
-    if needs_origin:
+    if origin is None and needs_origin:
         needs_session = (
             rules_need_session(cfg.rules) or classifier_may_run
         ) and source_session is None
@@ -412,32 +576,115 @@ def main(argv: list[str] | None = None) -> int:
 
     effective_session = source_session or (origin.session if origin is not None else None)
     effective_pane = source_pane or (origin.pane_id if origin is not None else pane_hint)
-    ctx = NotificationContext(
+    base_ctx = NotificationContext(
         title=title,
         message=message,
         source_pane=effective_pane,
         source_session=effective_session,
         source_window_id=origin.window_id if origin is not None else None,
         source_window_name=origin.window_name if origin is not None else None,
+        conversation_id=parsed.conversation_id,
     )
-    decision = decide_ingestion(ctx, cfg, explicit_tags=parsed.tags)
+
+    # Evaluate Stage 1 rules and explicit urgent marker before reading any transcript file.
+    decision = evaluate_rules(base_ctx, cfg.rules)
+    if decision is None:
+        if "urgent" in parsed.tags:
+            decision = IngestionDecision(
+                archived=False,
+                is_read=False,
+                tags=(),
+                decided_by="explicit_tag",
+                classification=TIER_NOTIFY_URGENT,
+            )
+        elif cfg.classifier.enabled:
+            final_text = _read_context_file(
+                parsed.context_file, cfg.classifier.transcript_max_chars
+            )
+            transcript_excerpt = load_recent_conversation_context(
+                transcript_path=parsed.transcript_path,
+                conversation_id=parsed.conversation_id,
+                path_templates=cfg.classifier.transcript_path_templates,
+                final_output_text=final_text,
+                tail_bytes=cfg.classifier.transcript_tail_bytes,
+                max_messages=cfg.classifier.transcript_max_messages,
+                max_chars=cfg.classifier.transcript_max_chars,
+            )
+            enriched_ctx = NotificationContext(
+                title=base_ctx.title,
+                message=base_ctx.message,
+                source_pane=base_ctx.source_pane,
+                source_session=base_ctx.source_session,
+                source_window_id=base_ctx.source_window_id,
+                source_window_name=base_ctx.source_window_name,
+                conversation_id=base_ctx.conversation_id,
+                transcript_excerpt=transcript_excerpt,
+            )
+            decision = classify_with_flash_lite(enriched_ctx, cfg.classifier)
+        else:
+            decision = IngestionDecision(
+                archived=False,
+                is_read=False,
+                tags=(),
+                decided_by="default",
+                classification=TIER_NOTIFY_NORMAL,
+            )
+
+    tier = validate_delivery_tier(decision.classification)
     merged_tags = normalize_tags([*parsed.tags, *decision.tags])
+    # Reconcile caller-supplied --tag urgent with a Stage 1 keep rule so
+    # persisted urgency, badges, and emitted classification never disagree.
+    if tier == TIER_NOTIFY_NORMAL and "urgent" in merged_tags:
+        tier = TIER_NOTIFY_URGENT
+        decision = IngestionDecision(
+            archived=False,
+            is_read=False,
+            tags=decision.tags,
+            decided_by=decision.decided_by,
+            classification=TIER_NOTIFY_URGENT,
+        )
 
     store.insert(
         title,
         message,
-        source_pane=source_pane,
+        source_pane=effective_pane,
         source_session=effective_session,
+        is_read=decision.is_read,
         is_archived=decision.archived,
         tags=merged_tags,
     )
-    if decision.archived:
-        # Silently archived on arrival: leave unread/urgent badges untouched and
-        # avoid opening or signaling the floating viewer.
+    if tier == TIER_SILENT_ARCHIVE or decision.archived:
+        if parsed.emit_decision:
+            _emit_decision_json(
+                decision,
+                tags=merged_tags,
+                source_pane=effective_pane,
+                source_session=effective_session,
+            )
+        return 0
+
+    if tier == TIER_NOTIFY_READ or decision.is_read:
+        # Mark read without incrementing unread badges or popping the floating pane;
+        # silently refresh any already-open viewer so the item appears in read history.
+        tmux_ctl.signal_live_viewers()
+        if parsed.emit_decision:
+            _emit_decision_json(
+                decision,
+                tags=merged_tags,
+                source_pane=effective_pane,
+                source_session=effective_session,
+            )
         return 0
 
     _sync_badges(store, tmux_ctl)
     tmux_ctl.open_or_signal_viewer(self_bin, session=source_session)
+    if parsed.emit_decision:
+        _emit_decision_json(
+            decision,
+            tags=merged_tags,
+            source_pane=effective_pane,
+            source_session=effective_session,
+        )
     return 0
 
 

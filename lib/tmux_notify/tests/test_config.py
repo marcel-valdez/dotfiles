@@ -456,3 +456,33 @@ def test_invalid_rules_section_and_classifier_values_warn_and_fallback(
     assert "config warning" in err.lower()
     assert cfg.rules == ()
     assert cfg.classifier == ClassifierConfig()
+
+
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0002
+def test_stage1_read_action_and_classifier_transcript_settings_parse(
+    tmp_path: Path,
+) -> None:
+    cfg_path = tmp_path / "four_tier.toml"
+    cfg_path.write_text(
+        "[[rules]]\n"
+        'name = "mark-ambiguous-read"\n'
+        'prefix = "info-sync"\n'
+        'action = "read"\n'
+        "\n"
+        "[classifier]\n"
+        "enabled = true\n"
+        "transcript_tail_bytes = 131072\n"
+        "transcript_max_messages = 6\n"
+        "transcript_max_chars = 2400\n"
+        'transcript_path_templates = ["~/.logs/{conversation_id}/transcript.jsonl"]\n',
+        encoding="utf-8",
+    )
+    cfg = load_config(path=cfg_path, env={"HOME": str(tmp_path)})
+    assert len(cfg.rules) == 1
+    assert cfg.rules[0].action == "read"
+    assert cfg.classifier.transcript_tail_bytes == 131072
+    assert cfg.classifier.transcript_max_messages == 6
+    assert cfg.classifier.transcript_max_chars == 2400
+    assert cfg.classifier.transcript_path_templates == (
+        "~/.logs/{conversation_id}/transcript.jsonl",
+    )

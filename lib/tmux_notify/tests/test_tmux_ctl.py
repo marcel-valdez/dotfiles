@@ -1608,3 +1608,51 @@ def test_get_pane_origin_resolves_pane_and_session_and_handles_failures(
     assert fallback == PaneOrigin(
         session="gtd", window_id="@4", window_name="inbox", pane_id="%12"
     )
+
+
+# Governing: docs/openspec/specs/agent-notification-filter/spec.md#req-0004
+# Verifies: docs/openspec/specs/agent-notification-filter/spec.md#req-0004 OriginPaneResolver.resolve/provides[4]@70c4c788 positive
+def test_find_pane_by_conversation_id_prefers_canonical_grouped_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _make_cfg(tmp_path)
+    target_cid = "9afa9f35-5bfe-4b75-b427-aebd741e15d5"
+    seen_cmds: list[list[str]] = []
+
+    def _tmux_runner(cmd: list[str]) -> FakeResult:
+        seen_cmds.append(cmd)
+        if len(cmd) >= 2 and cmd[1] == "list-panes":
+            # Same pane %45 appears in a hidden/grouped alias session first, then canonical.
+            return FakeResult(
+                0,
+                "_grouped_alias\tdev\t@1\tagent\t%45\t/dev/pts/45\t1001\n"
+                "dev\tdev\t@1\tagent\t%45\t/dev/pts/45\t1001\n"
+                "other\t\t@2\tcmd\t%99\t/dev/pts/99\t2002\n",
+                "",
+            )
+        return FakeResult(1, "", "unexpected")
+
+    monkeypatch.setattr(
+        tmux_ctl,
+        "_pids_on_tty",
+        lambda tty, fallback_pid: [1001, 1002] if tty == "/dev/pts/45" else [2002],
+    )
+    monkeypatch.setattr(
+        tmux_ctl,
+        "_pid_matches_conversation",
+        lambda pid, cid: pid == 1002 and cid == target_cid,
+    )
+
+    ctl = TmuxController(cfg, runner=_tmux_runner)
+    origin = ctl.find_pane_by_conversation_id(target_cid)
+    assert origin == PaneOrigin(
+        session="dev",
+        window_id="@1",
+        window_name="agent",
+        pane_id="%45",
+    )
+
+    # Malformed conversation ID is rejected before invoking tmux.
+    seen_cmds.clear()
+    assert ctl.find_pane_by_conversation_id("../bad") is None
+    assert seen_cmds == []
