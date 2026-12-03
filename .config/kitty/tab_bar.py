@@ -7,7 +7,7 @@ from kitty.tab_bar import DrawData, ExtraData, TabBarData, draw_title, Screen, a
 
 # Powerline symbols
 SEPARATOR = ""
-THEME_BG = as_rgb(0x1c1c1c)
+THEME_BG = as_rgb(0x212734)
 REFRESH_TIME = 2.0
 timer_id = None
 
