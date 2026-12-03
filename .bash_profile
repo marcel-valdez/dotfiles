@@ -12,6 +12,8 @@ if [ -r "${HOME}/.bash_profile.local" ]; then
   . "${HOME}/.bash_profile.local"
 fi
 
+# Managed via ~/.local/bin (already on PATH); suppress duplicate alias gcert7= injection.
+
 # Finish with a successful command so the first prompt's [Exit: ...]
 # (PIPESTATUS) does not show the status of the test above.
 true

@@ -463,6 +463,7 @@ fi
 unset POSIXLY_CORRECT
 set +o posix 2>/dev/null || true
 
+# Managed via ~/.local/bin (already on PATH); suppress duplicate alias gcert7= injection.
 
 #+begin_src sh [ -n "$EAT_SHELL_INTEGRATION_DIR" ] && \ source "$EAT_SHELL_INTEGRATION_DIR/bash"
 #+end_src sh
