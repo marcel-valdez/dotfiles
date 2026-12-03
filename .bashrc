@@ -460,6 +460,12 @@ if [[ -r "${HOME}/.bashrc.local" ]]; then
   source "${HOME}/.bashrc.local"
 fi
 
+# Re-apply ble.sh color scheme if ~/.bashrc.local configured BLESH_COLOR_SCHEME
+# after ble.sh sourced ~/.blerc.
+if [[ -n "${BLE_VERSION:-}" ]] && declare -F blesh_apply_color_scheme &>/dev/null; then
+  blesh_apply_color_scheme
+fi
+
 unset POSIXLY_CORRECT
 set +o posix 2>/dev/null || true
 

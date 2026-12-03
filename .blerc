@@ -4,12 +4,41 @@ if [[ -f "${HOME}/projects/blesh-extra/hg-sabbrev.sh" ]]; then
   source "${HOME}/projects/blesh-extra/hg-sabbrev.sh"
 fi
 
-if [[ -f "${HOME}/res/dracula_blesh_color_scheme.sh" ]]; then
-  source "${HOME}/res/dracula_blesh_color_scheme.sh"
-  ble/contrib/scheme:dracula/initialize
-else
-  bleopt color_scheme=catppuccin_mocha
-fi
+# Select ble.sh color scheme from $BLESH_COLOR_SCHEME (defaults to base16).
+# Resolves ~/res/<name>_blesh_color_scheme.sh first; otherwise delegates to
+# `bleopt color_scheme=<name>`.
+function blesh_apply_color_scheme {
+  local force=0
+  if [[ "${1:-}" == "--force" ]]; then
+    force=1
+  fi
+
+  local scheme="${BLESH_COLOR_SCHEME:-base16}"
+  if (( ! force )) && [[ "${_BLESH_APPLIED_COLOR_SCHEME:-}" == "${scheme}" ]]; then
+    return 0
+  fi
+
+  # Clear any pending pre-initialization face hooks when re-applying (e.g.
+  # after ~/.bashrc.local exports BLESH_COLOR_SCHEME post-ble.sh load).
+  if [[ -z "${_ble_color_faces_initialized:-}" ]]; then
+    blehook color_setface_load=
+    bleopt_color_scheme='default'
+  fi
+
+  local custom_file="${HOME}/res/${scheme}_blesh_color_scheme.sh"
+  if [[ -f "${custom_file}" ]]; then
+    bleopt_color_scheme='default'
+    source "${custom_file}"
+    local init_fn="ble/contrib/scheme:${scheme}/initialize"
+    if declare -F "${init_fn}" &>/dev/null; then
+      "${init_fn}"
+    fi
+  else
+    bleopt color_scheme="${scheme}"
+  fi
+  _BLESH_APPLIED_COLOR_SCHEME="${scheme}"
+}
+blesh_apply_color_scheme
 
 # 1. Force the emacs keymap (Optional, but ensures you aren't stuck in vi_imap)
 bleopt default_keymap=emacs
