@@ -270,6 +270,10 @@
 (setq ediff-fuzz-factor 2)
 
 (require 'org-mode-config)
+(require 'gtd-md-nav)
+;; Opt-in GTD Markdown & configurable task-ledger (`gtd.org`) navigation.
+(setq gtd-md-nav-ledger-filename "gtd.org")
+(gtd-md-nav-setup-hooks)
 
 ;; This package seems to cause freeze and memory issues.
 ;(use-package org-notify
