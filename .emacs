@@ -220,8 +220,16 @@
       (use-package multi-term
         :ensure t
         :config
-        ;; start an emacs server so editors use an emacs buffer
-        (setq-local server-name (concat "server" (getenv "DISPLAY")))
+        ;; start an emacs server so editors use an emacs buffer. It is named
+        ;; after the X display (DISPLAY ":0" -> "server:0"), or plain "server"
+        ;; when DISPLAY is a socket path, as XQuartz sets it on macOS
+        ;; (/var/run/com.apple.launchd.XXXX/org.xquartz:0): appending that
+        ;; path made the socket path too long ("Service name too long").
+        (let ((display (getenv "DISPLAY")))
+          (setq server-name
+                (if (and display (not (string-match-p "/" display)))
+                    (concat "server" display)
+                  "server")))
         (if (not (daemonp))
             (server-start))
         ;; start multi-term custom configurations
