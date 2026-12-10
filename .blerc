@@ -4,6 +4,145 @@ if [[ -f "${HOME}/projects/blesh-extra/hg-sabbrev.sh" ]]; then
   source "${HOME}/projects/blesh-extra/hg-sabbrev.sh"
 fi
 
+# Convert a ble.sh face name (e.g. region) to a tmux style string in $ret.
+# Inspects the resolved face bitmask directly so both TrueColor (#rrggbb) and
+# indexed 256/ANSI colors (colour0-colour255) translate cleanly without CSS
+# color-name mismatches (e.g. ble.sh's base16 "navy"/"silver").
+function blesh_face_to_tmux_style {
+  local face=$1
+  if [[ -z "${_ble_color_faces_initialized:-}" ]]; then
+    ble/color/initialize-faces || return 1
+  fi
+  local face_id_var="_ble_faces__${face}"
+  [[ -n "${!face_id_var:-}" ]] || return 1
+
+  # ble/color/face2g returns exit status 1 when a face resolves to 0 ("none"),
+  # so ignore its return code and decode the populated bitmask in $ret.
+  local g='' style='' hex=''
+  ble/color/face2g "${face}" || true
+  g=${ret:-0}
+
+  if (( g & _ble_color_gflags_FgTrueColor )); then
+    printf -v hex '#%06x' "$(( (g >> 8) & 0xFFFFFF ))"
+    style+=",fg=${hex}"
+  elif (( g & _ble_color_gflags_FgIndexedColor )); then
+    style+=",fg=colour$(( (g >> 8) & 0xFF ))"
+  fi
+
+  if (( g & _ble_color_gflags_BgTrueColor )); then
+    printf -v hex '#%06x' "$(( (g >> 32) & 0xFFFFFF ))"
+    style+=",bg=${hex}"
+  elif (( g & _ble_color_gflags_BgIndexedColor )); then
+    style+=",bg=colour$(( (g >> 32) & 0xFF ))"
+  fi
+
+  (( g & _ble_color_gflags_Bold ))      && style+=',bold'
+  (( g & _ble_color_gflags_Underline )) && style+=',underscore'
+  (( g & _ble_color_gflags_Blink ))     && style+=',blink'
+  (( g & _ble_color_gflags_Invisible )) && style+=',hidden'
+  (( g & _ble_color_gflags_Revert ))    && style+=',reverse'
+  (( g & _ble_color_gflags_Strike ))    && style+=',strikethrough'
+  (( g & _ble_color_gflags_Italic ))    && style+=',italics'
+
+  ret="${style#,}"
+  [[ -n "${ret}" ]] || ret='default'
+}
+
+# Sync ble.sh region selection and search-match faces to tmux copy-mode styles
+# in a single batched tmux command.
+function blesh_sync_tmux_copy_style {
+  [[ -n "${TMUX:-}" ]] || return 0
+  command -v tmux &>/dev/null || return 0
+
+  local ret='' sel_style='' match_style='' cur_match_style=''
+  blesh_face_to_tmux_style region        && sel_style=$ret
+  blesh_face_to_tmux_style region_match  && match_style=$ret
+  blesh_face_to_tmux_style region_target && cur_match_style=$ret
+
+  local -a tmux_args=()
+  if [[ -n "${sel_style}" ]]; then
+    tmux_args+=(set-option -gw copy-mode-selection-style "${sel_style}")
+  fi
+  if [[ -n "${match_style}" ]]; then
+    (( ${#tmux_args[@]} )) && tmux_args+=(';')
+    tmux_args+=(set-option -gw copy-mode-match-style "${match_style}")
+  fi
+  if [[ -n "${cur_match_style}" ]]; then
+    (( ${#tmux_args[@]} )) && tmux_args+=(';')
+    tmux_args+=(set-option -gw copy-mode-current-match-style "${cur_match_style}")
+  fi
+
+  if (( ${#tmux_args[@]} )); then
+    command tmux "${tmux_args[@]}" &>/dev/null || true
+  fi
+}
+
+# Post-mutation hook for direct `ble-face` edits so manual tweaks to region*
+# faces (or full `ble-face -r` resets) propagate immediately to tmux.
+function blesh_on_face_change {
+  (( ADVICE_EXIT == 0 )) || return 0
+  [[ -n "${_ble_color_faces_initialized:-}" ]] || return 0
+  [[ -z "${_BLESH_APPLYING_SCHEME:-}" && -z "${_ble_color_faces_initializing:-}" ]] || return 0
+
+  local mutates=0 touches_region=0 has_reset_target=0 is_reset=0 arg
+  for arg in "${ADVICE_WORDS[@]:1}"; do
+    case "${arg}" in
+    (-r|--reset)
+      mutates=1
+      is_reset=1
+      ;;
+    (-s)
+      mutates=1
+      ;;
+    (--*)
+      ;;
+    (-[a-zA-Z]*r*)
+      mutates=1
+      is_reset=1
+      ;;
+    (-[a-zA-Z]*s*)
+      mutates=1
+      case "${arg}" in
+      (*region*|*@*|*\**|*\?*) touches_region=1 ;;
+      esac
+      ;;
+    (-*)
+      ;;
+    (*=*)
+      mutates=1
+      case "${arg%%=*}" in
+      (*region*|*@*|*\**|*\?*) touches_region=1 ;;
+      esac
+      ;;
+    (*)
+      has_reset_target=1
+      case "${arg}" in
+      (*region*|*@*|*\**|*\?*) touches_region=1 ;;
+      esac
+      ;;
+    esac
+  done
+
+  if (( mutates && (touches_region || (is_reset && ! has_reset_target)) )); then
+    blesh_sync_tmux_copy_style
+  fi
+}
+
+# Keep tmux copy-mode styles in sync when users switch schemes via
+# `bleopt color_scheme=...` or edit region* faces directly via `ble-face`.
+if declare -F ble/function#advice &>/dev/null; then
+  # shellcheck disable=SC2016
+  ble/function#advice around bleopt/check:color_scheme '
+    local _blesh_outer_applying="${_BLESH_APPLYING_SCHEME:-}"
+    local _BLESH_APPLYING_SCHEME=1
+    ble/function#advice/do
+    if [[ -z "${_blesh_outer_applying}" ]] && (( ADVICE_EXIT == 0 )) && [[ -n "${_ble_color_faces_initialized:-}" ]]; then
+      blesh_sync_tmux_copy_style
+    fi
+  '
+  ble/function#advice after ble/color/face 'blesh_on_face_change'
+fi
+
 # Select ble.sh color scheme from $BLESH_COLOR_SCHEME (defaults to base16).
 # Resolves ~/res/<name>_blesh_color_scheme.sh first; otherwise delegates to
 # `bleopt color_scheme=<name>`.
@@ -17,6 +156,8 @@ function blesh_apply_color_scheme {
   if (( ! force )) && [[ "${_BLESH_APPLIED_COLOR_SCHEME:-}" == "${scheme}" ]]; then
     return 0
   fi
+
+  local _BLESH_APPLYING_SCHEME=1
 
   # Clear any pending pre-initialization face hooks when re-applying (e.g.
   # after ~/.bashrc.local exports BLESH_COLOR_SCHEME post-ble.sh load).
@@ -37,6 +178,12 @@ function blesh_apply_color_scheme {
     bleopt color_scheme="${scheme}"
   fi
   _BLESH_APPLIED_COLOR_SCHEME="${scheme}"
+
+  if [[ -z "${_ble_color_faces_initialized:-}" ]]; then
+    blehook color_setface_load+="blesh_sync_tmux_copy_style"
+  else
+    blesh_sync_tmux_copy_style
+  fi
 }
 blesh_apply_color_scheme
 
