@@ -6,13 +6,14 @@ def usage
   puts "Example for N times: "
   puts "watch -n 10 echo 'this will print 10 times'"
   puts "Example for each X milliseconds: "
-  puts "watch -f 1 echo 'this will print every second'"
+  puts "watch -f 1000 echo 'this will print every second'"
 end
 
 def pop_arg(args, index)
   arg = args[index+1]
   args.delete_at index
   args.delete_at index
+  return arg
 end
 
 if ARGV.length == 0
@@ -21,7 +22,7 @@ end
 
 
 
-freq = 1
+freq = 1000
 count = 99999999
 args = ARGV
 args.each_index do |index|
