@@ -374,12 +374,26 @@ else
   log_debug "Emacs daemon already running, not starting another one."
 fi
 
-# This loads nvm
+# This loads nvm. The upstream installer puts it in ${NVM_DIR}; Homebrew keeps
+# it under its own prefix (its nvm.sh then creates ${NVM_DIR} and links nvm.sh
+# and nvm-exec into it).
 log_debug "Loading NVM"
-[ -s "${NVM_DIR}/nvm.sh" ] && . "${NVM_DIR}/nvm.sh"
+for _nvm_sh in "${NVM_DIR}/nvm.sh" /opt/homebrew/opt/nvm/nvm.sh "${HOME}/homebrew/opt/nvm/nvm.sh"; do
+  if [ -s "${_nvm_sh}" ]; then
+    . "${_nvm_sh}"
+    break
+  fi
+done
+unset _nvm_sh
 # This loads nvm bash_completion
 log_debug "Loading NVM bash completion"
-[ -s "${NVM_DIR}/bash_completion" ] && . "${NVM_DIR}/bash_completion"
+for _nvm_completion in "${NVM_DIR}/bash_completion" /opt/homebrew/opt/nvm/etc/bash_completion.d/nvm "${HOME}/homebrew/opt/nvm/etc/bash_completion.d/nvm"; do
+  if [ -s "${_nvm_completion}" ]; then
+    . "${_nvm_completion}"
+    break
+  fi
+done
+unset _nvm_completion
 log_debug "Loaded NVM"
 
 # Load RVM into a shell session *as a function*
