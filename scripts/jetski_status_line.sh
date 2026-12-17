@@ -302,6 +302,8 @@ fi
 BAR=""
 TOTAL_BARS=10
 FILLED_BARS=$((USED_PCT_INT / 10))
+(( FILLED_BARS < 0 )) && FILLED_BARS=0
+(( FILLED_BARS > TOTAL_BARS )) && FILLED_BARS=$TOTAL_BARS
 for ((i=0; i<FILLED_BARS; i++)); do BAR="${BAR}▰"; done
 for ((i=FILLED_BARS; i<TOTAL_BARS; i++)); do BAR="${BAR}▱"; done
 
