@@ -23,7 +23,6 @@
 !.viminfo
 !.vimrc
 !.gitignore
-!GOOGLE_OFFICE_MERGE.md
 !.emacs
 # Machine-local Emacs settings: same scheme as .config/kitty/local.conf.
 .emacs.local
@@ -49,6 +48,9 @@
 # Per-feature design docs (intent, plans, specs); see .artifacts/README.md.
 !.artifacts/
 !.artifacts/**
+# Repository overview and machine/environment guides; see .docs/README.md.
+!.docs/
+!.docs/**
 
 # include the bin folder
 !bin/
