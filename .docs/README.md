@@ -13,7 +13,7 @@ Shared cross-machine configurations live on `main_ubuntu`, while machine-specifi
   |---|---|---|
   | [`.config/kitty/local.conf`](../.config/kitty/local.conf) | `globinclude local.conf` in [`.config/kitty/kitty.conf`](../.config/kitty/kitty.conf) | Monitor-tuned font family, size, rendering, Powerline `symbol_map` |
   | [`.tmux.conf.local`](../.tmux.conf.local) | `source-file -q` at end of [`.tmux.conf`](../.tmux.conf) | Machine-local tmux overrides |
-  | [`.emacs.local`](../.emacs.local) | `custom-file` + `load` in [`.emacs`](../.emacs) | Local Emacs Custom settings and machine overrides |
+  | [`.emacs.local`](../.emacs.local) | `load` in [`.emacs`](../.emacs) | Hand-written local Emacs overrides (Emacs Custom writes to git-ignored `~/.emacs.d/emacs-local.el`) |
   | [`.bashrc.local`](../.bashrc.local) | `source` in [`.bashrc`](../.bashrc) | Local interactive bash setup |
   | [`.bash_profile.local`](../.bash_profile.local) | `.` in [`.bash_profile`](../.bash_profile) | Local login shell setup |
   | [`.bash_aliases.local`](../.bash_aliases.local) | `.` in [`.bash_aliases`](../.bash_aliases) | Local aliases |

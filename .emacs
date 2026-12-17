@@ -33,14 +33,21 @@
 ;; the corp-only bits it used to configure have been stripped out of it.
 (with-library at-office)
 
-;; Machine-local settings that are never committed live in ~/.emacs.local (the
-;; repository only tracks a commented template of it).  Route Emacs Custom and
-;; `package-list-packages' writes there too so interactive changes never dirty
-;; tracked ~/.emacs.  Loaded right after host-role detection so it can override
-;; `at-office-is-*' flags; errors are reported without aborting init.
-(setq custom-file (expand-file-name "~/.emacs.local"))
+;; Hand-edited machine-local overrides live in ~/.emacs.local (the repository
+;; only tracks a commented template of it).  Loaded right after host-role
+;; detection so it can override `at-office-is-*' flags; errors are reported
+;; without aborting init.
+(let ((local-init (expand-file-name "~/.emacs.local")))
+  (when (file-readable-p local-init)
+    (with-demoted-errors "Error loading ~/.emacs.local: %S"
+      (load local-init nil t t))))
+
+;; Route Emacs Custom and `package-list-packages' writes to git-ignored
+;; ~/.emacs.d/emacs-local.el so interactive customize changes never dirty
+;; tracked ~/.emacs or ~/.emacs.local.
+(setq custom-file (expand-file-name "~/.emacs.d/emacs-local.el"))
 (when (file-readable-p custom-file)
-  (with-demoted-errors "Error loading ~/.emacs.local: %S"
+  (with-demoted-errors "Error loading ~/.emacs.d/emacs-local.el: %S"
     (load custom-file nil t t)))
 ;; initialize use-package
 (unless (package-installed-p 'use-package)
@@ -110,7 +117,7 @@
 (recentf-mode)
 
 ;; Default theme for both terminal and GUI Emacs unless overridden locally via
-;; `custom-enabled-themes' in ~/.emacs.local.
+;; `custom-enabled-themes' in `custom-file' or ~/.emacs.local.
 (use-package atom-one-dark-theme
   :ensure t
   :defer t
@@ -120,9 +127,9 @@
 
 (defun marcel/apply-shared-faces (specs)
   "Apply shared face SPECS without overwriting or polluting `custom-file'.
-Any face already saved by Custom in ~/.emacs.local (`saved-face') is left
-untouched so machine-local overrides win, and `saved-face' is cleared on
-faces applied here so `custom-save-all' does not copy them into ~/.emacs.local."
+Any face already saved by Custom (`saved-face') is left untouched so
+machine-local overrides win, and `saved-face' is cleared on faces applied here
+so `custom-save-all' does not copy them into `custom-file'."
   (let (to-apply)
     (dolist (spec specs)
       (unless (get (car spec) 'saved-face)
@@ -831,7 +838,7 @@ faces applied here so `custom-save-all' does not copy them into ~/.emacs.local."
       '(add-hook 'js-mode-hook 'flymake-jslint-load))))
 
 ;; Shared face overrides kept explicitly in ~/.emacs so Emacs Custom writes
-;; remain confined to ~/.emacs.local (`custom-file').
+;; remain confined to `custom-file' (~/.emacs.d/emacs-local.el).
 (marcel/apply-shared-faces
  '((ac-candidate-face ((t (:inherit popup-face))))
    (bg:erc-color-face2 ((t (:background "blue1"))))
