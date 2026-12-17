@@ -21,6 +21,7 @@
 
 ;;; Code:
 
+(require 'button)
 (require 'cl-lib)
 (require 'eldoc)
 (require 'json)
@@ -29,9 +30,14 @@
 (require 'xref)
 
 (declare-function popup-tip "popup" (string &rest args))
+(declare-function browse-url "browse-url" (url &rest args))
 (declare-function markdown-link-p "markdown-mode" ())
 (declare-function markdown-link-url "markdown-mode" ())
+(declare-function markdown-follow-thing-at-point "markdown-mode" (arg))
+(declare-function org-open-at-point "org" (&optional arg))
 (defvar markdown-follow-link-functions)
+(defvar org-open-at-point-functions)
+(defvar gtd-md-nav-mode)
 
 (defgroup gtd-md-nav nil
   "Opt-in GTD Markdown and Org task navigation via sidecar JSON index."
@@ -71,6 +77,40 @@ file are eligible for `gtd-md-nav-mode' when opted in via TOML config."
                  string
                  (repeat string))
   :group 'gtd-md-nav)
+
+(defcustom gtd-md-nav-conv-open-command nil
+  "Optional command (string or argv list) to invoke `gtd_jetski_ext_provider.py'."
+  :type '(choice (const :tag "Auto-detect" nil)
+                 string
+                 (repeat string))
+  :group 'gtd-md-nav)
+
+(defcustom gtd-md-nav-tmux-popup-width "90%"
+  "Width passed via `--popup-width' when opening a conversation popup."
+  :type 'string
+  :group 'gtd-md-nav)
+
+(defcustom gtd-md-nav-tmux-popup-height "85%"
+  "Height passed via `--popup-height' when opening a conversation popup."
+  :type 'string
+  :group 'gtd-md-nav)
+
+(defcustom gtd-md-nav-jetski-cli-program "jetski-cli"
+  "Executable name or path passed via `--jetski-cli' for `--open'."
+  :type 'string
+  :group 'gtd-md-nav)
+
+(defconst gtd-md-nav--conv-uuid-pattern
+  "[0-9a-fA-F]\\{8\\}-[0-9a-fA-F]\\{4\\}-[0-9a-fA-F]\\{4\\}-[0-9a-fA-F]\\{4\\}-[0-9a-fA-F]\\{12\\}"
+  "Canonical 36-character UUID regexp fragment.")
+
+(defconst gtd-md-nav--conv-hex8-pattern
+  "[0-9a-fA-F]\\{8\\}"
+  "8-hexadecimal conversation prefix regexp fragment.")
+
+(defconst gtd-md-nav--conv-property-keys
+  '("CONV" "CONVERSATION_ID" "CONVERSATIONS" "JETSKI_CONVERSATION_ID")
+  "Org `:PROPERTIES:' keys recognized as conversation ID containers.")
 
 (defconst gtd-md-nav--career-follow-words
   '("baseline" "em" "eng" "engineer" "ic" "impact" "level" "multiplier"
@@ -318,6 +358,28 @@ Invalidates by `(mtime . size)' and returns nil on missing or corrupt JSON."
     (let* ((scripts-py (and root (expand-file-name "scripts/gtd_task_index.py" root)))
            (bin-py (and root (expand-file-name "bin/gtd_task_index.py" root)))
            (exe (executable-find "gtd-task-index")))
+      (cond
+       ((and scripts-py (file-regular-p scripts-py))
+        (list "python3" "-P" scripts-py))
+       ((and bin-py (file-regular-p bin-py))
+        (list "python3" "-P" bin-py))
+       (exe
+        (list exe)))))))
+
+;; Governing: SPEC-0002, REQ-0005, REQ-0007
+(defun gtd-md-nav--conv-open-command-for-workspace (root)
+  "Return argv list to invoke `gtd_jetski_ext_provider.py' for ROOT, or nil."
+  (cond
+   ((and (stringp gtd-md-nav-conv-open-command)
+         (not (string-empty-p gtd-md-nav-conv-open-command)))
+    (list gtd-md-nav-conv-open-command))
+   ((and (listp gtd-md-nav-conv-open-command)
+         gtd-md-nav-conv-open-command)
+    (copy-sequence gtd-md-nav-conv-open-command))
+   (t
+    (let* ((scripts-py (and root (expand-file-name "scripts/gtd_jetski_ext_provider.py" root)))
+           (bin-py (and root (expand-file-name "bin/gtd_jetski_ext_provider.py" root)))
+           (exe (executable-find "gtd-jetski-ext-provider")))
       (cond
        ((and scripts-py (file-regular-p scripts-py))
         (list "python3" "-P" scripts-py))
@@ -714,13 +776,151 @@ Checks the current line first, then prefers non-LOGBOOK lines in the block."
                 :task task
                 :root (file-name-as-directory (expand-file-name root))))))))
 
+;; Governing: SPEC-0002, REQ-0005
+(defun gtd-md-nav--block-state-at-point ()
+  "Return `(IN-CODE-BLOCK . IN-PROPERTIES)' at the current line.
+Tracks Org literal blocks (`#+BEGIN_{SRC,EXAMPLE,QUOTE,VERSE}'..`#+END_*'),
+character- and length-matched Markdown fences, and Org `:PROPERTIES:' drawers."
+  (let ((target-bol (line-beginning-position))
+        (target-eol (line-end-position))
+        (org-block nil)
+        (fence-char nil)
+        (fence-len 0)
+        (in-properties nil)
+        (on-code-line nil)
+        (case-fold-search t)
+        (state-re
+         (concat "^\\(?:"
+                 "[ \t]*#\\+\\(BEGIN\\|END\\)_\\(SRC\\|EXAMPLE\\|QUOTE\\|VERSE\\)\\(?:$\\|[^A-Za-z0-9_]\\)"
+                 "\\|[ \t]*\\(```+\\)\\([^`\n]*\\)$"
+                 "\\|[ \t]*\\(~~~+\\)\\(.*\\)$"
+                 "\\|\\(\\*+[ \t]+\\|#\\{1,6\\}[ \t]+\\)"
+                 "\\|[ \t]*\\(:PROPERTIES:\\|:END:\\)[ \t]*$"
+                 "\\)")))
+    (save-excursion
+      (save-restriction
+        (widen)
+        (goto-char (point-min))
+        (while (and (not on-code-line)
+                    (re-search-forward state-re target-eol t))
+          (let ((mbol (match-beginning 0)))
+            (cond
+             (org-block
+              (when (and (match-string 1)
+                         (string= (upcase (match-string 1)) "END")
+                         (string= (upcase (match-string 2)) org-block))
+                (if (= mbol target-bol)
+                    (setq on-code-line t)
+                  (setq org-block nil))))
+             (fence-char
+              (cond
+               ((and (eq fence-char ?\`)
+                     (match-string 3)
+                     (>= (length (match-string 3)) fence-len)
+                     (string-blank-p (or (match-string 4) "")))
+                (if (= mbol target-bol)
+                    (setq on-code-line t)
+                  (setq fence-char nil
+                        fence-len 0)))
+               ((and (eq fence-char ?~)
+                     (match-string 5)
+                     (>= (length (match-string 5)) fence-len)
+                     (string-blank-p (or (match-string 6) "")))
+                (if (= mbol target-bol)
+                    (setq on-code-line t)
+                  (setq fence-char nil
+                        fence-len 0)))))
+             ((and (match-string 1)
+                   (string= (upcase (match-string 1)) "BEGIN"))
+              (setq org-block (upcase (match-string 2))
+                    in-properties nil))
+             ((match-string 3)
+              (setq fence-char ?\`
+                    fence-len (length (match-string 3))
+                    in-properties nil))
+             ((match-string 5)
+              (setq fence-char ?~
+                    fence-len (length (match-string 5))
+                    in-properties nil))
+             ((match-string 7)
+              (setq in-properties nil))
+             ((match-string 8)
+              (let ((tag (upcase (match-string 8))))
+                (cond
+                 ((string= tag ":PROPERTIES:")
+                  (unless (= mbol target-bol)
+                    (setq in-properties t)))
+                 ((string= tag ":END:")
+                  (unless (= mbol target-bol)
+                    (setq in-properties nil)))))))))))
+    (cons (or on-code-line (not (null org-block)) (not (null fence-char)))
+          in-properties)))
+
+;; Governing: SPEC-0002, REQ-0005
+(defun gtd-md-nav--in-code-block-p ()
+  "Return non-nil when point is inside an Org literal or Markdown fenced block."
+  (car (gtd-md-nav--block-state-at-point)))
+
+;; Governing: SPEC-0002, REQ-0005
+(defun gtd-md-nav--conv-ref-in-org-drawer-at-point (line col root index ledger-p &optional in-properties-known)
+  "Extract a `conv:' external ref plist on LINE at COL inside `:PROPERTIES:'."
+  (let ((in-props (cond
+                   ((eq in-properties-known 'known-true) t)
+                   ((eq in-properties-known 'known-false) nil)
+                   (t (let ((st (gtd-md-nav--block-state-at-point)))
+                        (and (not (car st)) (cdr st)))))))
+    (when (and in-props
+               (let ((case-fold-search t))
+                 (string-match
+                  "^[ \t]*:\\([A-Za-z0-9_-]+\\):[ \t]*\\(.*\\)$"
+                  line)))
+      (let ((key (upcase (match-string 1 line)))
+            (val-start (match-beginning 2))
+            (val-end (match-end 2)))
+        (when (and val-start
+                   (member key gtd-md-nav--conv-property-keys))
+          (let ((pos val-start)
+                (found nil)
+                (case-fold-search t)
+                (id-re (concat "\\`"
+                               "\\(?:" gtd-md-nav--conv-uuid-pattern
+                               "\\|" gtd-md-nav--conv-hex8-pattern "\\)"
+                               "\\'")))
+            (while (and (not found)
+                        (< pos val-end)
+                        (string-match "[^ \t,;]+" line pos))
+              (let ((tstart (match-beginning 0))
+                    (tend (match-end 0))
+                    (tok (match-string 0 line)))
+                (when (<= tend val-end)
+                  (when (and (<= tstart col) (<= col tend)
+                             (string-match-p id-re tok))
+                    (setq found
+                          (gtd-md-nav--enrich-ext-ref
+                           (list :kind 'ext :ext-kind "conv"
+                                 :ref (concat "conv:" (downcase tok))
+                                 :parent-id nil :url nil)
+                           root index ledger-p))))
+                (setq pos tend)))
+            found))))))
+
+(defun gtd-md-nav--overlaps-spans-p (start end spans)
+  "Return non-nil when `[START, END)' overlaps any span in SPANS."
+  (cl-some (lambda (span)
+             (and (< start (cdr span))
+                  (> end (car span))))
+           spans))
+
 ;; Governing: SPEC-0002, REQ-0005, REQ-0007
-(defun gtd-md-nav--line-span-ext-or-task (line col root index ledger-name ledger-p ext-enabled)
+(defun gtd-md-nav--line-span-ext-or-task (line col root index ledger-name ledger-p ext-enabled &optional skip-body-conv)
   "Inspect LINE at COL for Org links, Markdown links, URLs, and external tokens.
 Returns a cons `(HANDLED . RESULT)' where HANDLED is non-nil when point sits
-inside a link or URL span whose precedence suppresses bare `L<N>' fallback."
+inside a link or URL span whose precedence suppresses bare `L<N>' fallback.
+When SKIP-BODY-CONV is non-nil, omits body `conv:' extraction (used inside
+`:PROPERTIES:' drawers where only conversation property keys apply)."
   (let ((handled nil)
-        (result nil))
+        (result nil)
+        (excluded-spans nil))
     ;; 1. Org bracket links `[[url][label]]' or `[[url]]'.
     (let ((pos 0)
           (org-re "\\[\\[\\([^]\n]+\\)\\]\\(?:\\[\\([^]\n]*\\)\\]\\)?\\]"))
@@ -728,6 +928,7 @@ inside a link or URL span whose precedence suppresses bare `L<N>' fallback."
         (let ((mstart (match-beginning 0))
               (mend (match-end 0))
               (url (match-string 1 line)))
+          (push (cons mstart mend) excluded-spans)
           (if (and (<= mstart col) (<= col mend))
               (let ((ledger-ref (gtd-md-nav--parse-ledger-link-target url ledger-name))
                     (ext-ref (gtd-md-nav--parse-link-target-ext url)))
@@ -743,33 +944,37 @@ inside a link or URL span whose precedence suppresses bare `L<N>' fallback."
     ;; 2. Markdown `[label](url)' links (not starting inside `[[').
     (unless handled
       (let ((pos 0)
-            (md-re "\\[\\(?:[^][\n]\\|\\[[^]\n]*\\]\\)*\\](\\([^()\n]+\\))"))
+            (md-re "\\[\\(?:[^][\n]\\|\\[[^]\n]*\\]\\)*\\](\\(\\(?:[^()\n]\\|([^()\n]*)\\)+\\))"))
         (while (and (not handled) (string-match md-re line pos))
           (let ((mstart (match-beginning 0))
                 (mend (match-end 0))
                 (url (match-string 1 line)))
-            (if (and (<= mstart col) (<= col mend)
-                     (not (and (> mstart 0) (eq (aref line (1- mstart)) ?\[)))
+            (if (and (not (and (> mstart 0) (eq (aref line (1- mstart)) ?\[)))
                      (not (string-prefix-p "[[" (substring line mstart))))
-                (let ((ledger-ref (gtd-md-nav--parse-ledger-link-target url ledger-name))
-                      (ext-ref (gtd-md-nav--parse-link-target-ext url)))
-                  (setq handled t)
-                  (setq result
-                        (cond
-                         (ledger-ref
-                          (gtd-md-nav--resolve-md-task-ref ledger-ref root index))
-                         ((and ext-ref ext-enabled)
-                          (gtd-md-nav--enrich-ext-ref ext-ref root index ledger-p))
-                         (t nil))))
+                (progn
+                  (push (cons mstart mend) excluded-spans)
+                  (if (and (<= mstart col) (<= col mend))
+                      (let ((ledger-ref (gtd-md-nav--parse-ledger-link-target url ledger-name))
+                            (ext-ref (gtd-md-nav--parse-link-target-ext url)))
+                        (setq handled t)
+                        (setq result
+                              (cond
+                               (ledger-ref
+                                (gtd-md-nav--resolve-md-task-ref ledger-ref root index))
+                               ((and ext-ref ext-enabled)
+                                (gtd-md-nav--enrich-ext-ref ext-ref root index ledger-p))
+                               (t nil))))
+                    (setq pos mend)))
               (setq pos mend))))))
-    ;; 3. Bare `https?://...' URL spans.
+    ;; 3. Bare `https?://...' and `file://...' URL spans.
     (unless handled
       (let ((pos 0)
-            (url-re "https?://[^][:space:]<>\"')`]+"))
+            (url-re "\\(?:https?\\|file\\)://\\(?:[^][:space:]<>\"')`()]\\|([^][:space:]<>\"')`()]*)\\)+"))
         (while (and (not handled) (string-match url-re line pos))
           (let ((mstart (match-beginning 0))
                 (mend (match-end 0))
                 (raw-url (match-string 0 line)))
+            (push (cons mstart mend) excluded-spans)
             (if (and (<= mstart col) (<= col mend))
                 (let ((ext-ref (gtd-md-nav--parse-google-url raw-url)))
                   (setq handled t)
@@ -777,7 +982,7 @@ inside a link or URL span whose precedence suppresses bare `L<N>' fallback."
                     (setq result
                           (gtd-md-nav--enrich-ext-ref ext-ref root index ledger-p))))
               (setq pos mend))))))
-    ;; 4. Bare external tokens (`doco.<id>', `cl/<digits>', `b/<digits>').
+    ;; 4. Bare external tokens (`doco.<id>', `cl/<digits>', `b/<digits>', `conv:').
     (unless handled
       (let ((doco-re "\\(?:^\\|[^A-Za-z0-9_./-]\\)\\(doco\\.[A-Za-z0-9_-]\\{3,\\}\\)\\(?:$\\|[^A-Za-z0-9_/-]\\)")
             (cl-re "\\(?:^\\|[^A-Za-z0-9_./-]\\)\\(cl/\\([0-9]+\\)\\)\\(?:$\\|[^A-Za-z0-9_/-]\\)")
@@ -789,7 +994,8 @@ inside a link or URL span whose precedence suppresses bare `L<N>' fallback."
             (let ((tstart (match-beginning 1))
                   (tend (match-end 1))
                   (tok (match-string 1 line)))
-              (if (and (<= tstart col) (<= col tend))
+              (if (and (not (gtd-md-nav--overlaps-spans-p tstart tend excluded-spans))
+                       (<= tstart col) (<= col tend))
                   (progn
                     (setq handled t)
                     (when ext-enabled
@@ -806,7 +1012,8 @@ inside a link or URL span whose precedence suppresses bare `L<N>' fallback."
             (let ((tstart (match-beginning 1))
                   (tend (match-end 1))
                   (num (match-string 2 line)))
-              (if (and (<= tstart col) (<= col tend))
+              (if (and (not (gtd-md-nav--overlaps-spans-p tstart tend excluded-spans))
+                       (<= tstart col) (<= col tend))
                   (progn
                     (setq handled t)
                     (when ext-enabled
@@ -824,7 +1031,8 @@ inside a link or URL span whose precedence suppresses bare `L<N>' fallback."
             (let ((tstart (match-beginning 1))
                   (tend (match-end 1))
                   (num (match-string 2 line)))
-              (if (and (<= tstart col) (<= col tend))
+              (if (and (not (gtd-md-nav--overlaps-spans-p tstart tend excluded-spans))
+                       (<= tstart col) (<= col tend))
                   (progn
                     (setq handled t)
                     (when ext-enabled
@@ -834,7 +1042,42 @@ inside a link or URL span whose precedence suppresses bare `L<N>' fallback."
                                    :ref (concat "b/" num)
                                    :parent-id nil :url nil)
                              root index ledger-p))))
-                (setq pos tend)))))))
+                (setq pos tend)))))
+        (unless skip-body-conv
+          (let ((conv-re (concat
+                          "\\(?:^\\|[^A-Za-z0-9_]\\)"
+                          "\\("
+                          "\\(?:\\(?:CONV\\|CONVERSATION_ID\\)[ \t]*[:=][ \t]*\"?\\|#conv:\\)"
+                          "\\(" gtd-md-nav--conv-uuid-pattern
+                          "\\|" gtd-md-nav--conv-hex8-pattern "\\)"
+                          "\\)"
+                          "\\(?:$\\|[^A-Za-z0-9_-]\\)"))
+                (pos 0))
+            (while (and (not handled)
+                        (let ((case-fold-search t))
+                          (string-match conv-re line pos)))
+              (let* ((tstart (match-beginning 1))
+                     (raw-tend (match-end 1))
+                     (raw-tok (match-string 1 line))
+                     (has-open-quote (string-match-p "\"[0-9a-fA-F]" raw-tok))
+                     (tend (if (and has-open-quote
+                                    (< raw-tend (length line))
+                                    (eq (aref line raw-tend) ?\"))
+                               (1+ raw-tend)
+                             raw-tend))
+                     (conv-id (downcase (match-string 2 line))))
+                (if (and (not (gtd-md-nav--overlaps-spans-p tstart tend excluded-spans))
+                         (<= tstart col) (<= col tend))
+                    (progn
+                      (setq handled t)
+                      (when ext-enabled
+                        (setq result
+                              (gtd-md-nav--enrich-ext-ref
+                               (list :kind 'ext :ext-kind "conv"
+                                     :ref (concat "conv:" conv-id)
+                                     :parent-id nil :url nil)
+                               root index ledger-p))))
+                  (setq pos raw-tend))))))))
     (cons handled result)))
 
 ;; Governing: SPEC-0002, REQ-0005, REQ-0007
@@ -844,34 +1087,42 @@ Enforces strict precedence so Markdown/Org link spans and external URLs or
 tokens are never shadowed by bare `L<N>'."
   (let ((root (gtd-md-nav--find-root)))
     (when root
-      (let* ((cfg (gtd-md-nav--resolve-config root))
-             (ext-enabled (plist-get cfg :ext-enabled))
-             (index (gtd-md-nav--load-index root))
-             (ledger-name (or (and index (gethash "ledger_filename" index))
-                              (plist-get cfg :ledger-filename)
-                              gtd-md-nav-ledger-filename))
-             (ledger-p (gtd-md-nav--ledger-buffer-p root))
-             (bol (line-beginning-position))
-             (eol (line-end-position))
-             (col (- (point) bol))
-             (line (buffer-substring-no-properties bol eol))
-             (span (gtd-md-nav--line-span-ext-or-task
-                    line col root index ledger-name ledger-p ext-enabled))
-             (handled (car span))
-             (res (cdr span)))
-        (cond
-         (res res)
-         ((and handled (not ledger-p)) nil)
-         (ledger-p
-          (let ((task (gtd-md-nav--org-task-at-point index)))
-            (when task
-              (list :kind 'task
-                    :ref (gethash "org_id" task)
-                    :task task
-                    :root (file-name-as-directory (expand-file-name root))))))
-         (index
-          (let ((ref (gtd-md-nav--ref-at-point ledger-name)))
-            (gtd-md-nav--resolve-md-task-ref ref root index))))))))
+      (let ((block-state (gtd-md-nav--block-state-at-point)))
+        (unless (car block-state)
+          (let* ((in-props (cdr block-state))
+                 (cfg (gtd-md-nav--resolve-config root))
+                 (ext-enabled (plist-get cfg :ext-enabled))
+                 (index (gtd-md-nav--load-index root))
+                 (ledger-name (or (and index (gethash "ledger_filename" index))
+                                  (plist-get cfg :ledger-filename)
+                                  gtd-md-nav-ledger-filename))
+                 (ledger-p (gtd-md-nav--ledger-buffer-p root))
+                 (bol (line-beginning-position))
+                 (eol (line-end-position))
+                 (col (- (point) bol))
+                 (line (buffer-substring-no-properties bol eol))
+                 (drawer-conv (and in-props
+                                   ext-enabled
+                                   (gtd-md-nav--conv-ref-in-org-drawer-at-point
+                                    line col root index ledger-p 'known-true)))
+                 (span (unless drawer-conv
+                         (gtd-md-nav--line-span-ext-or-task
+                          line col root index ledger-name ledger-p ext-enabled in-props)))
+                 (handled (or drawer-conv (car span)))
+                 (res (or drawer-conv (cdr span))))
+            (cond
+             (res res)
+             ((and handled (not ledger-p)) nil)
+             (ledger-p
+              (let ((task (gtd-md-nav--org-task-at-point index)))
+                (when task
+                  (list :kind 'task
+                        :ref (gethash "org_id" task)
+                        :task task
+                        :root (file-name-as-directory (expand-file-name root))))))
+             (index
+              (let ((ref (gtd-md-nav--ref-at-point ledger-name)))
+                (gtd-md-nav--resolve-md-task-ref ref root index))))))))))
 
 ;; Governing: SPEC-0002, REQ-0005
 (defun gtd-md-nav--resolve-task-at-point ()
@@ -1031,12 +1282,10 @@ moved heading."
     (let ((title (gethash "title" entry))
           (turn-sum (gethash "turn_summary" entry))
           (sum-lines (gethash "summary_lines" entry))
-          (det-lines (gethash "detail_lines" entry))
           (fetched (gethash "fetched_at_epoch" entry)))
       (or (and (stringp title) (not (string-empty-p title)))
           (and (stringp turn-sum) (not (string-empty-p turn-sum)))
           (and (listp sum-lines) sum-lines)
-          (and (listp det-lines) det-lines)
           (numberp fetched)))))
 
 (defun gtd-md-nav--ext-error-fields (err-obj)
@@ -1111,7 +1360,11 @@ moved heading."
      ((and fresh-p (not perm-err) (not stale-err))
       (string-join
        (gtd-md-nav--ext-take-lines
-        (gtd-md-nav--format-ext-summary-lines entry canonical-ref ext-kind)
+        (split-string
+         (string-join
+          (gtd-md-nav--format-ext-summary-lines entry canonical-ref ext-kind)
+          "\n")
+         "\n" t)
         gtd-md-nav-eldoc-max-lines)
        "\n"))
      ;; 2. Active permanent_error: error card, zero background refresh on hover.
@@ -1148,14 +1401,90 @@ moved heading."
       (gtd-md-nav--maybe-trigger-ext-refresh root ref-plist nil)
       (string-join
        (gtd-md-nav--ext-take-lines
-        (gtd-md-nav--format-ext-summary-lines
-         entry canonical-ref ext-kind " [stale, refreshing...]")
+        (split-string
+         (string-join
+          (gtd-md-nav--format-ext-summary-lines
+           entry canonical-ref ext-kind " [stale, refreshing...]")
+          "\n")
+         "\n" t)
         gtd-md-nav-eldoc-max-lines)
        "\n"))
      ;; 5. Cold miss or expired error without display data: Loading + trigger refresh.
      (t
       (gtd-md-nav--maybe-trigger-ext-refresh root ref-plist nil)
       (format "Loading %s..." canonical-ref)))))
+
+(defun gtd-md-nav--detail-url-line-p (line &optional expected-url)
+  "Return non-nil if LINE is a URL line that is empty or matches EXPECTED-URL."
+  (let ((case-fold-search t))
+    (when (string-match "^\\(?:Web \\)?URL:[ \t]*\\(.*\\)$" line)
+      (let ((val (string-trim (match-string 1 line))))
+        (or (string-empty-p val)
+            (and (stringp expected-url)
+                 (not (string-empty-p expected-url))
+                 (string= val expected-url)))))))
+
+(defun gtd-md-nav--format-conv-details-dict (details)
+  "Synthesize detail lines from DETAILS hash table when `detail_lines' is empty."
+  (let ((lines nil)
+        (cid (gethash "conversation_id" details))
+        (residency (or (let ((rd (gethash "residency_detail" details)))
+                         (and (stringp rd) (not (string-empty-p rd)) rd))
+                       (gethash "residency" details)))
+        (role (gethash "role" details))
+        (ws (gethash "workspace" details))
+        (branch (gethash "branch" details))
+        (model (gethash "model" details))
+        (steps (gethash "steps" details))
+        (created (gethash "created" details))
+        (modified (gethash "modified" details))
+        (last-input (or (let ((li (gethash "last_input" details)))
+                          (and (stringp li) (not (string-empty-p li)) li))
+                        (gethash "last_user_input_at" details)))
+        (waiting (gethash "waiting_prompt" details))
+        (last-prompt (gethash "last_prompt" details))
+        (last-reply (gethash "last_reply" details))
+        (resume (gethash "resume_command" details))
+        (candidates (gethash "candidates" details)))
+    (when (and (stringp cid) (not (string-empty-p cid)))
+      (push (format "Conversation ID: %s" cid) lines))
+    (when (and (stringp residency) (not (string-empty-p residency)))
+      (push (format "Residency: %s" residency) lines))
+    (when (and (stringp role) (not (string-empty-p role)))
+      (push (format "Role: %s" role) lines))
+    (when (stringp ws)
+      (push (format "Workspace: %s" (if (string-empty-p ws) "(none)" ws)) lines))
+    (when (stringp branch)
+      (push (format "Branch: %s" (if (string-empty-p branch) "(none)" branch)) lines))
+    (when (stringp model)
+      (push (format "Model: %s" (if (string-empty-p model) "unknown" model)) lines))
+    (when (numberp steps)
+      (push (format "Steps: %d" steps) lines))
+    (when (stringp created)
+      (push (format "Created: %s" (if (string-empty-p created) "unknown" created)) lines))
+    (when (stringp modified)
+      (push (format "Modified: %s" (if (string-empty-p modified) "unknown" modified)) lines))
+    (when (stringp last-input)
+      (push (format "Last Input: %s" (if (string-empty-p last-input) "unknown" last-input)) lines))
+    (when (stringp waiting)
+      (push (format "Waiting Prompt: %s" (if (string-empty-p waiting) "(none)" waiting)) lines))
+    (when (stringp last-prompt)
+      (push (format "Last Prompt: %s" (if (string-empty-p last-prompt) "(none)" last-prompt)) lines))
+    (when (stringp last-reply)
+      (push (format "Last Reply: %s" (if (string-empty-p last-reply) "(none)" last-reply)) lines))
+    (when (and (stringp resume) (not (string-empty-p resume)))
+      (push (format "Resume Command: %s" resume) lines))
+    (when (listp candidates)
+      (dolist (cand candidates)
+        (when (hash-table-p cand)
+          (let ((uid (gethash "conversation_id" cand))
+                (ctitle (gethash "title" cand)))
+            (when (and (stringp uid) (not (string-empty-p uid)))
+              (push (if (and (stringp ctitle) (not (string-empty-p ctitle)))
+                        (format "Candidate: %s (%s)" uid ctitle)
+                      (format "Candidate: %s" uid))
+                    lines))))))
+    (nreverse lines)))
 
 ;; Governing: SPEC-0002, REQ-0005, REQ-0007
 (defun gtd-md-nav--format-ext-details-card (root ref-plist cache-path &optional refresh-error)
@@ -1196,6 +1525,12 @@ moved heading."
      (t
       (when has-refresh-err
         (push (format "[ERR refresh_failed] %s: %s" canonical-ref refresh-error) parts))
+      (when (hash-table-p perm-err)
+        (let ((ef (gtd-md-nav--ext-error-fields perm-err)))
+          (push (if (string-empty-p (cdr ef))
+                    (format "[ERR %s] %s" (car ef) canonical-ref)
+                  (format "[ERR %s] %s: %s" (car ef) canonical-ref (cdr ef)))
+                parts)))
       (when (hash-table-p stale-err)
         (let ((ef (gtd-md-nav--ext-error-fields stale-err)))
           (push (if (string-empty-p (cdr ef))
@@ -1212,6 +1547,7 @@ moved heading."
                         url))
              (e-pid (or (gethash "parent_id" entry) parent-id))
              (det-lines (gethash "detail_lines" entry))
+             (details-dict (gethash "details" entry))
              (fetched (gethash "fetched_at_epoch" entry))
              (rendered-url-line (and (stringp e-url)
                                      (not (string-empty-p e-url))
@@ -1220,12 +1556,16 @@ moved heading."
           (push rendered-url-line parts))
         (when (and (stringp e-pid) (not (string-empty-p e-pid)))
           (push (format "Parent Doc: %s" e-pid) parts))
-        (when (listp det-lines)
+        (cond
+         ((and (listp det-lines) det-lines)
           (dolist (dl det-lines)
             (when (and (stringp dl)
                        (not (string-empty-p dl))
-                       (not (and rendered-url-line (string= dl rendered-url-line))))
+                       (not (gtd-md-nav--detail-url-line-p dl e-url)))
               (push dl parts))))
+         ((hash-table-p details-dict)
+          (dolist (dl (gtd-md-nav--format-conv-details-dict details-dict))
+            (push dl parts))))
         (when (numberp fetched)
           (push (format "Fetched: %s"
                         (format-time-string "%Y-%m-%d %H:%M:%S"
@@ -1242,6 +1582,15 @@ moved heading."
     (let ((inhibit-read-only t))
       (erase-buffer)
       (insert details "\n")
+      (goto-char (point-min))
+      (while (re-search-forward "^URL: \\(https?://[^ \t\n]+\\)$" nil t)
+        (let ((url (match-string 1)))
+          (make-text-button (match-beginning 1) (match-end 1)
+                            'url url
+                            'follow-link t
+                            'help-echo (format "Open %s" url)
+                            'action (lambda (btn)
+                                      (browse-url (button-get btn 'url))))))
       (goto-char (point-min)))))
 
 (defun gtd-md-nav--extract-proc-error (proc proc-buf)
@@ -1581,15 +1930,210 @@ post-completion debounce (`debounce_seconds'). Returns process or nil."
                   items)))))
     (nreverse items)))
 
+;;; Async Conversation Navigation (`C-c C-o`)
+
+(defun gtd-md-nav--conv-thing-at-point ()
+  "Return external `conv:' plist at point when recognized and enabled, else nil."
+  (let ((thing (gtd-md-nav--thing-at-point)))
+    (when (and thing
+               (eq (plist-get thing :kind) 'ext)
+               (equal (plist-get thing :ext-kind) "conv"))
+      thing)))
+
+;; Governing: SPEC-0002, REQ-0005, REQ-0007
+(defun gtd-md-nav--on-conv-open-done (proc proc-buf stderr-buf canonical-ref)
+  "Handle JSON and stderr from `gtd_jetski_ext_provider.py --open'."
+  (unwind-protect
+      (let* ((proc-ok (and (eq (process-status proc) 'exit)
+                           (zerop (process-exit-status proc))))
+             (err-proc (and (buffer-live-p stderr-buf)
+                            (get-buffer-process stderr-buf)))
+             (_ (when (and err-proc (process-live-p err-proc))
+                  (accept-process-output err-proc 0.05)))
+             (raw (if (buffer-live-p proc-buf)
+                      (with-current-buffer proc-buf
+                        (string-trim
+                         (buffer-substring-no-properties (point-min) (point-max))))
+                    ""))
+             (stderr-raw (if (buffer-live-p stderr-buf)
+                             (with-current-buffer stderr-buf
+                               (string-trim
+                                (buffer-substring-no-properties (point-min) (point-max))))
+                           ""))
+             (stderr-line (and (not (string-empty-p stderr-raw))
+                               (car (split-string stderr-raw "\n" t))))
+             (parsed (and (not (string-empty-p raw))
+                          (ignore-errors
+                            (json-parse-string raw
+                                               :object-type 'hash-table
+                                               :array-type 'list
+                                               :null-object nil
+                                               :false-object nil)))))
+        (if (not (hash-table-p parsed))
+            (let ((err-detail (or stderr-line
+                                  (and (not (string-empty-p raw))
+                                       (car (split-string raw "\n" t))))))
+              (message "gtd-md-nav: failed to open %s (%s)%s"
+                       canonical-ref
+                       (if proc-ok "invalid JSON" (format "exit %s" (process-exit-status proc)))
+                       (if err-detail (format ": %s" err-detail) "")))
+          (let ((status (gethash "status" parsed))
+                (msg (gethash "message" parsed))
+                (resume-cmd (gethash "resume_command" parsed))
+                (conv-id (gethash "conversation_id" parsed))
+                (session-name (gethash "session_name" parsed))
+                (pane-id (gethash "pane_id" parsed)))
+            (cond
+             ((equal status "focused")
+              (message "%s"
+                       (if (and (stringp msg) (not (string-empty-p msg)))
+                           msg
+                         (format "Focused pane %s in %s"
+                                 (or pane-id "") (or session-name "")))))
+             ((equal status "popup")
+              (message "%s"
+                       (if (and (stringp msg) (not (string-empty-p msg)))
+                           msg
+                         (format "Opened popup for %s" (or conv-id canonical-ref)))))
+             ((equal status "no_tmux")
+              (let ((copy-cmd (cond
+                               ((and (stringp resume-cmd)
+                                     (not (string-empty-p resume-cmd)))
+                                resume-cmd)
+                               ((and (stringp conv-id)
+                                     (not (string-empty-p conv-id)))
+                                (format "%s --conversation=%s"
+                                        gtd-md-nav-jetski-cli-program conv-id)))))
+                (when copy-cmd
+                  (kill-new copy-cmd))
+                (message "%s"
+                         (cond
+                          ((and (stringp msg) (not (string-empty-p msg)))
+                           (format "Copied to kill ring (%s)" msg))
+                          (copy-cmd
+                           (format "Copied to kill ring: %s" copy-cmd))
+                          (t
+                           "No tmux client available.")))))
+             (t
+              (message "gtd-md-nav: %s"
+                       (cond
+                        ((and (stringp msg) (not (string-empty-p msg)))
+                         (if (and (not proc-ok) stderr-line)
+                             (format "%s (%s)" msg stderr-line)
+                           msg))
+                        ((and (not proc-ok) stderr-line)
+                         stderr-line)
+                        (t
+                         (format "Cannot open %s (%s)"
+                                 canonical-ref (or status "error"))))))))))
+    (when (buffer-live-p proc-buf)
+      (kill-buffer proc-buf))
+    (when (buffer-live-p stderr-buf)
+      (kill-buffer stderr-buf))))
+
+;; Governing: SPEC-0002, REQ-0005, REQ-0007
+(defun gtd-md-nav--open-conv-async (conv-thing)
+  "Asynchronously run `--open' for CONV-THING via `make-process'."
+  (let* ((canonical-ref (plist-get conv-thing :ref))
+         (root (plist-get conv-thing :root))
+         (norm-root (and root (file-name-as-directory (expand-file-name root))))
+         (conv-arg (if (and (stringp canonical-ref)
+                            (string-prefix-p "conv:" canonical-ref))
+                       (substring canonical-ref 5)
+                     canonical-ref))
+         (cmd (gtd-md-nav--conv-open-command-for-workspace norm-root))
+         (default-dir (directory-file-name
+                       (expand-file-name
+                        (or norm-root
+                            (and buffer-file-name
+                                 (file-name-directory buffer-file-name))
+                            default-directory
+                            "."))))
+         (client-tty (or (frame-parameter nil 'tty) "")))
+    (if (not cmd)
+        (progn
+          (message "gtd-md-nav: no Jetski provider command found for %s" canonical-ref)
+          nil)
+      (let* ((full-cmd (append cmd
+                               (list "--open" conv-arg
+                                     "--client-tty" client-tty
+                                     "--default-dir" default-dir
+                                     "--popup-width" gtd-md-nav-tmux-popup-width
+                                     "--popup-height" gtd-md-nav-tmux-popup-height
+                                     "--jetski-cli" gtd-md-nav-jetski-cli-program
+                                     "--json")))
+             (proc-buf (generate-new-buffer " *gtd-md-nav-open*"))
+             (stderr-buf (generate-new-buffer " *gtd-md-nav-conv-open-stderr*"))
+             (default-directory (file-name-as-directory default-dir))
+             (proc
+              (condition-case err
+                  (make-process
+                   :name (format "gtd-conv-open-%s" conv-arg)
+                   :buffer proc-buf
+                   :stderr stderr-buf
+                   :command full-cmd
+                   :connection-type 'pipe
+                   :noquery t
+                   :coding 'utf-8
+                   :sentinel
+                   (lambda (p _event)
+                     (when (memq (process-status p) '(exit signal))
+                       (gtd-md-nav--on-conv-open-done
+                        p proc-buf stderr-buf canonical-ref))))
+                (error
+                 (when (buffer-live-p proc-buf)
+                   (kill-buffer proc-buf))
+                 (when (buffer-live-p stderr-buf)
+                   (kill-buffer stderr-buf))
+                 (message "gtd-md-nav: failed to start open for %s: %s"
+                          canonical-ref (error-message-string err))
+                 nil))))
+        proc))))
+
+;; Governing: SPEC-0002, REQ-0005, REQ-0007
+(defun gtd-md-nav-org-open-at-point ()
+  "Hook for `org-open-at-point-functions' handling `conv:' references."
+  (when gtd-md-nav-mode
+    (let ((conv-thing (gtd-md-nav--conv-thing-at-point)))
+      (when conv-thing
+        (gtd-md-nav--open-conv-async conv-thing)
+        t))))
+
+;; Governing: SPEC-0002, REQ-0005, REQ-0007
+(defun gtd-md-nav-follow-at-point (&optional arg)
+  "Open `conv:' reference at point asynchronously, or delegate link at point.
+Preserves prefix ARG when delegating to `org-open-at-point' or
+`markdown-follow-thing-at-point', locally suppressing
+`gtd-md-nav-org-open-at-point' to avoid double invocation."
+  (interactive "P")
+  (let ((conv-thing (when gtd-md-nav-mode
+                      (gtd-md-nav--conv-thing-at-point))))
+    (if conv-thing
+        (gtd-md-nav--open-conv-async conv-thing)
+      (cond
+       ((derived-mode-p 'org-mode)
+        (let ((org-open-at-point-functions
+               (and (boundp 'org-open-at-point-functions)
+                    (remq #'gtd-md-nav-org-open-at-point
+                          org-open-at-point-functions))))
+          (org-open-at-point arg)))
+       ((derived-mode-p 'markdown-mode)
+        (when (or (fboundp 'markdown-follow-thing-at-point)
+                  (require 'markdown-mode nil t))
+          (markdown-follow-thing-at-point arg)))
+       (t
+        (user-error "Nothing to follow at point"))))))
+
 ;;; Minor Mode & Opt-In Hook Wiring
 
 (defvar gtd-md-nav-mode-map
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "C-c d") #'gtd-md-nav-show-details)
+    (define-key map (kbd "C-c C-o") #'gtd-md-nav-follow-at-point)
     map)
   "Keymap for `gtd-md-nav-mode'.")
 
-;; Governing: SPEC-0002, REQ-0005
+;; Governing: SPEC-0002, REQ-0005, REQ-0007
 ;;;###autoload
 (define-minor-mode gtd-md-nav-mode
   "Minor mode providing GTD sidecar `eldoc', link-follow, and `xref' navigation."
@@ -1603,13 +2147,17 @@ post-completion debounce (`debounce_seconds'). Returns process or nil."
         (when (derived-mode-p 'markdown-mode)
           (add-hook 'markdown-follow-link-functions
                     #'gtd-md-nav-follow-link -10 t))
+        (when (derived-mode-p 'org-mode)
+          (add-hook 'org-open-at-point-functions
+                    #'gtd-md-nav-org-open-at-point -10 t))
         (when (plist-get cfg :eldoc-multiline)
           (setq-local eldoc-echo-area-use-multiline-p
                       gtd-md-nav-eldoc-max-lines))
         (eldoc-mode 1))
     (remove-hook 'eldoc-documentation-functions #'gtd-md-nav-eldoc-fn t)
     (remove-hook 'xref-backend-functions #'gtd-md-nav-xref-backend t)
-    (remove-hook 'markdown-follow-link-functions #'gtd-md-nav-follow-link t)))
+    (remove-hook 'markdown-follow-link-functions #'gtd-md-nav-follow-link t)
+    (remove-hook 'org-open-at-point-functions #'gtd-md-nav-org-open-at-point t)))
 
 ;; Governing: SPEC-0002, REQ-0005
 ;;;###autoload

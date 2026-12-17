@@ -13,6 +13,8 @@
 (require 'json)
 (require 'gtd-md-nav)
 
+(defvar org-open-at-point-functions)
+
 (defun test-gtd-md-nav--write-fixture (dir &optional enabled)
   "Create a temporary GTD workspace in DIR with sidecar index and sample docs."
   (let* ((gtd-dir (expand-file-name ".gtd" dir))
@@ -1223,6 +1225,957 @@
             (when (buffer-live-p ledger-buf)
               (with-current-buffer ledger-buf (set-buffer-modified-p nil))
               (kill-buffer ledger-buf))))
+      (delete-directory tmp t))))
+
+;;; Jetski Conversation Reference Tests (SPEC-0002, REQ-0005, REQ-0007)
+
+;; Governing: SPEC-0002, REQ-0005
+;; Checks: docs/openspec/specs/markdown_readability_and_emacs_nav/spec.md#req-0005
+(ert-deftest gtd-md-nav-test-conv-inline-variants-and-precedence ()
+  "Verify inline `conv:' variant detection, UUID non-splitting, and at-point precedence."
+  (let* ((tmp (make-temp-file "gtd-nav-conv-inline-" t))
+         (process-environment (cons "AGENTIC_GTD_CONFIG=" process-environment))
+         (gtd-md-nav-user-config-file (expand-file-name "no-user.toml" tmp)))
+    (test-gtd-md-nav--reset-ext-state)
+    (unwind-protect
+        (let* ((fix (test-gtd-md-nav--write-ext-fixture tmp t))
+               (daily (plist-get fix :daily))
+               (uuid1 "11111111-2222-3333-4444-555555555555")
+               (uuid2 "22222222-3333-4444-5555-666666666666"))
+          (with-temp-file daily
+            (insert "# Daily Plan\n\n"
+                    (format "1. Variants CONV=a1b2c3d4 CONV:\"%s\" CONVERSATION_ID=%s conversation_id: B2C3D4E5 #conv:c3d4e5f6.\n"
+                            uuid1 uuid2)
+                    "2. Two refs: CONV=aaaa1111 and #conv:bbbb2222 on one line.\n"
+                    "3. Mixed: [L2](gtd.org#L2) with cl/456 and CONV=dddd4444.\n"
+                    "4. Invalid: MY_CONV=eeee5555 CONV=1234abcd5678 #conv:1234567 CONV=a1b2c3d4-zzzz bare a1b2c3d4.\n"
+                    "5. Link precedence: [See CONV=eeee5555](gtd.org#L2).\n"))
+          (with-current-buffer (find-file-noselect daily)
+            (unwind-protect
+                (progn
+                  (gtd-md-nav-mode 1)
+                  ;; Inline variants on line 1.
+                  (goto-char (point-min))
+                  (search-forward "CONV=a1b2c3d4")
+                  (backward-char 2)
+                  (let ((res (gtd-md-nav--thing-at-point)))
+                    (should (eq (plist-get res :kind) 'ext))
+                    (should (equal (plist-get res :ext-kind) "conv"))
+                    (should (equal (plist-get res :ref) "conv:a1b2c3d4")))
+                  ;; Quoted full UUID checked near start and near end: never splits to 8-hex!
+                  (goto-char (point-min))
+                  (search-forward (format "CONV:\"%s\"" uuid1))
+                  (goto-char (+ (match-beginning 0) 8))
+                  (let ((res (gtd-md-nav--thing-at-point)))
+                    (should (equal (plist-get res :ext-kind) "conv"))
+                    (should (equal (plist-get res :ref) (concat "conv:" uuid1))))
+                  (goto-char (point-min))
+                  (search-forward (format "CONV:\"%s\"" uuid1))
+                  (backward-char 3)
+                  (let ((res (gtd-md-nav--thing-at-point)))
+                    (should (equal (plist-get res :ext-kind) "conv"))
+                    (should (equal (plist-get res :ref) (concat "conv:" uuid1))))
+                  ;; CONVERSATION_ID=<uuid>
+                  (goto-char (point-min))
+                  (search-forward (format "CONVERSATION_ID=%s" uuid2))
+                  (backward-char 4)
+                  (let ((res (gtd-md-nav--thing-at-point)))
+                    (should (equal (plist-get res :ref) (concat "conv:" uuid2))))
+                  ;; conversation_id: B2C3D4E5 (case-insensitive & lowercased)
+                  (goto-char (point-min))
+                  (search-forward "conversation_id: B2C3D4E5")
+                  (backward-char 2)
+                  (let ((res (gtd-md-nav--thing-at-point)))
+                    (should (equal (plist-get res :ref) "conv:b2c3d4e5")))
+                  ;; #conv:c3d4e5f6
+                  (goto-char (point-min))
+                  (search-forward "#conv:c3d4e5f6")
+                  (backward-char 2)
+                  (let ((res (gtd-md-nav--thing-at-point)))
+                    (should (equal (plist-get res :ref) "conv:c3d4e5f6")))
+                  ;; Two refs on one line -> picks exact token under point.
+                  (goto-char (point-min))
+                  (search-forward "CONV=aaaa1111")
+                  (backward-char 2)
+                  (should (equal (plist-get (gtd-md-nav--thing-at-point) :ref)
+                                 "conv:aaaa1111"))
+                  (search-forward "#conv:bbbb2222")
+                  (backward-char 2)
+                  (should (equal (plist-get (gtd-md-nav--thing-at-point) :ref)
+                                 "conv:bbbb2222"))
+                  ;; Alongside [L2](gtd.org#L2) and cl/456.
+                  (goto-char (point-min))
+                  (search-forward "[L2](gtd.org#L2)")
+                  (backward-char 4)
+                  (should (eq (plist-get (gtd-md-nav--thing-at-point) :kind) 'task))
+                  (search-forward "cl/456")
+                  (backward-char 2)
+                  (should (equal (plist-get (gtd-md-nav--thing-at-point) :ref) "cl/456"))
+                  (search-forward "CONV=dddd4444")
+                  (backward-char 2)
+                  (should (equal (plist-get (gtd-md-nav--thing-at-point) :ref)
+                                 "conv:dddd4444"))
+                  ;; Invalid tokens yield nil.
+                  (dolist (bad '("MY_CONV=eeee5555" "1234abcd5678" "#conv:1234567"
+                                 "a1b2c3d4-zzzz" "bare a1b2c3d4"))
+                    (goto-char (point-min))
+                    (search-forward bad)
+                    (backward-char 2)
+                    (should-not (gtd-md-nav--thing-at-point)))
+                  ;; Explicit ledger link [See CONV=eeee5555](gtd.org#L2) -> task beats conv.
+                  (goto-char (point-min))
+                  (search-forward "See CONV=eeee5555")
+                  (backward-char 2)
+                  (let ((res (gtd-md-nav--thing-at-point)))
+                    (should (eq (plist-get res :kind) 'task))
+                    (should (equal (plist-get res :ref) "refactor-api-router"))))
+              (kill-buffer (current-buffer)))))
+      (delete-directory tmp t))))
+
+;; Governing: SPEC-0002, REQ-0005
+;; Checks: docs/openspec/specs/markdown_readability_and_emacs_nav/spec.md#req-0005
+(ert-deftest gtd-md-nav-test-conv-org-drawer-multi-token-at-point ()
+  "Verify Org `:PROPERTIES:' drawer multi-token conv resolution and heading reset."
+  (let* ((tmp (make-temp-file "gtd-nav-conv-drawer-" t))
+         (process-environment (cons "AGENTIC_GTD_CONFIG=" process-environment))
+         (gtd-md-nav-user-config-file (expand-file-name "no-user.toml" tmp)))
+    (test-gtd-md-nav--reset-ext-state)
+    (unwind-protect
+        (let* ((fix (test-gtd-md-nav--write-ext-fixture tmp t))
+               (ledger (plist-get fix :ledger))
+               (daily (plist-get fix :daily))
+               (uuid1 "11111111-2222-3333-4444-555555555555")
+               (uuid2 "22222222-3333-4444-5555-666666666666")
+               (uuid3 "33333333-4444-5555-6666-777777777777"))
+          (with-temp-file ledger
+            (insert "* Projects :WORK:\n"
+                    "** DOING [#0] Refactor API Router :CURRENT:\n"
+                    "   :PROPERTIES:\n"
+                    "   :ID: refactor-api-router\n"
+                    "   :CONV: a1b2c3d4\n"
+                    (format "   :CONVERSATION_ID: %s\n" uuid1)
+                    (format "   :CONVERSATIONS: B2C3D4E5, %s; c3d4e5f6  d4e5f6a7\n" uuid2)
+                    (format "   :JETSKI_CONVERSATION_ID: %s\n" uuid3)
+                    "   :OTHER_KEY: CONV=cafe1234\n"
+                    "   :END:\n"
+                    "   - Outside drawer :CONVERSATIONS: e5f6a7b8\n"
+                    "* TODO Unclosed Drawer Task\n"
+                    "  :PROPERTIES:\n"
+                    "  :CONV: f1e2d3c4\n"
+                    "* TODO Crossed Org Heading\n"
+                    "  :CONVERSATIONS: 9999aaaa\n"
+                    "  :PROPERTIES:\n"
+                    "  :ID: second-unclosed\n"
+                    "# Markdown Heading\n"
+                    "  :CONVERSATIONS: 8888bbbb\n"))
+          (with-current-buffer (find-file-noselect ledger)
+            (unwind-protect
+                (progn
+                  (org-mode)
+                  (gtd-md-nav-mode 1)
+                  ;; :CONV: inside drawer.
+                  (goto-char (point-min))
+                  (search-forward ":CONV: a1b2c3d4")
+                  (backward-char 2)
+                  (let ((res (gtd-md-nav--thing-at-point)))
+                    (should (eq (plist-get res :kind) 'ext))
+                    (should (equal (plist-get res :ext-kind) "conv"))
+                    (should (equal (plist-get res :ref) "conv:a1b2c3d4")))
+                  ;; :CONVERSATION_ID: inside drawer.
+                  (goto-char (point-min))
+                  (search-forward (format ":CONVERSATION_ID: %s" uuid1))
+                  (backward-char 3)
+                  (should (equal (plist-get (gtd-md-nav--thing-at-point) :ref)
+                                 (concat "conv:" uuid1)))
+                  ;; :CONVERSATIONS: comma/semicolon/space multi-token picks exact token at point.
+                  (goto-char (point-min))
+                  (search-forward ":CONVERSATIONS: B2C3D4E5")
+                  (backward-char 2)
+                  (should (equal (plist-get (gtd-md-nav--thing-at-point) :ref)
+                                 "conv:b2c3d4e5"))
+                  (search-forward uuid2)
+                  (backward-char 3)
+                  (should (equal (plist-get (gtd-md-nav--thing-at-point) :ref)
+                                 (concat "conv:" uuid2)))
+                  (search-forward "c3d4e5f6")
+                  (backward-char 2)
+                  (should (equal (plist-get (gtd-md-nav--thing-at-point) :ref)
+                                 "conv:c3d4e5f6"))
+                  (search-forward "d4e5f6a7")
+                  (backward-char 2)
+                  (should (equal (plist-get (gtd-md-nav--thing-at-point) :ref)
+                                 "conv:d4e5f6a7"))
+                  ;; :JETSKI_CONVERSATION_ID: inside drawer.
+                  (goto-char (point-min))
+                  (search-forward (format ":JETSKI_CONVERSATION_ID: %s" uuid3))
+                  (backward-char 3)
+                  (should (equal (plist-get (gtd-md-nav--thing-at-point) :ref)
+                                 (concat "conv:" uuid3)))
+                  ;; :OTHER_KEY: inside drawer does not resolve as conv.
+                  (goto-char (point-min))
+                  (search-forward "CONV=cafe1234")
+                  (backward-char 2)
+                  (should-not (equal (plist-get (gtd-md-nav--thing-at-point) :ext-kind)
+                                     "conv"))
+                  ;; Outside drawer :CONVERSATIONS: rejected as conv.
+                  (goto-char (point-min))
+                  (search-forward "e5f6a7b8")
+                  (backward-char 2)
+                  (should-not (equal (plist-get (gtd-md-nav--thing-at-point) :ext-kind)
+                                     "conv"))
+                  ;; Inside unclosed drawer before heading -> matched.
+                  (goto-char (point-min))
+                  (search-forward ":CONV: f1e2d3c4")
+                  (backward-char 2)
+                  (should (equal (plist-get (gtd-md-nav--thing-at-point) :ref)
+                                 "conv:f1e2d3c4"))
+                  ;; Crossed `* ...' heading resets unclosed drawer -> rejected.
+                  (goto-char (point-min))
+                  (search-forward "9999aaaa")
+                  (backward-char 2)
+                  (should-not (equal (plist-get (gtd-md-nav--thing-at-point) :ext-kind)
+                                     "conv"))
+                  ;; Crossed `# ...' heading resets unclosed drawer -> rejected.
+                  (goto-char (point-min))
+                  (search-forward "8888bbbb")
+                  (backward-char 2)
+                  (should-not (equal (plist-get (gtd-md-nav--thing-at-point) :ext-kind)
+                                     "conv")))
+              (kill-buffer (current-buffer))))
+          ;; In Markdown buffer, outside-drawer and heading-crossed :CONVERSATIONS: yield nil.
+          (with-temp-file daily
+            (insert "# Plan\n"
+                    ":CONVERSATIONS: a1b2c3d4\n"
+                    ":PROPERTIES:\n"
+                    "# Subheading\n"
+                    ":CONVERSATIONS: b2c3d4e5\n"))
+          (with-current-buffer (find-file-noselect daily)
+            (unwind-protect
+                (progn
+                  (gtd-md-nav-mode 1)
+                  (goto-char (point-min))
+                  (search-forward "a1b2c3d4")
+                  (backward-char 2)
+                  (should-not (gtd-md-nav--thing-at-point))
+                  (search-forward "b2c3d4e5")
+                  (backward-char 2)
+                  (should-not (gtd-md-nav--thing-at-point)))
+              (kill-buffer (current-buffer)))))
+      (delete-directory tmp t))))
+
+;; Governing: SPEC-0002, REQ-0005
+;; Checks: docs/openspec/specs/markdown_readability_and_emacs_nav/spec.md#req-0005
+(ert-deftest gtd-md-nav-test-conv-skips-org-literal-and-markdown-fences-and-urls ()
+  "Verify Org literal blocks, char/length-matched Markdown fences, and Jetski URLs return nil."
+  (let* ((tmp (make-temp-file "gtd-nav-conv-skip-" t))
+         (process-environment (cons "AGENTIC_GTD_CONFIG=" process-environment))
+         (gtd-md-nav-user-config-file (expand-file-name "no-user.toml" tmp))
+         (uuid3 "33333333-4444-5555-6666-777777777777")
+         (uuid4 "44444444-5555-6666-7777-888888888888"))
+    (test-gtd-md-nav--reset-ext-state)
+    (unwind-protect
+        (let* ((fix (test-gtd-md-nav--write-ext-fixture tmp t))
+               (daily (plist-get fix :daily)))
+          (with-temp-file daily
+            (insert "# Daily Plan\n\n"
+                    "#+BEGIN_SRC bash\n"
+                    "CONV=dead0001\n"
+                    "#+END_SRC\n"
+                    "#+BEGIN_QUOTE\n"
+                    "#conv:dead0002\n"
+                    "#+END_QUOTE\n"
+                    "#+BEGIN_VERSE\n"
+                    "CONVERSATION_ID=dead0003\n"
+                    "#+END_VERSE\n"
+                    "````markdown\n"
+                    "```\n"
+                    "~~~\n"
+                    "CONV=cafe0001\n"
+                    "````\n"
+                    "~~~~text\n"
+                    "~~~\n"
+                    "````\n"
+                    "#conv:cafe0002\n"
+                    "~~~~\n"
+                    (format "- Host URL: https://jetski.corp.google.com/box/host/c/%s\n" uuid3)
+                    (format "- Direct URL: https://jetski.corp.google.com/c/%s\n" uuid4)
+                    "- Query URL: https://example.com/?CONV=a1b2c3d4\n"
+                    "- File URL: file:///tmp/CONV=dead0004/log\n"
+                    (format "- Wrapped link: [CONV=a1b2c3d4](https://jetski.corp.google.com/box/h/c/%s)\n" uuid3)
+                    "- Paren link: [CONV=b2c3d4e5](https://example.com/p_(1))\n"
+                    (format "- Org wrapped: [[https://jetski.corp.google.com/box/h/c/%s][CONV=c3d4e5f6]]\n" uuid3)
+                    "- Post-block resumption: CONV=abcd1234.\n"))
+          (with-current-buffer (find-file-noselect daily)
+            (unwind-protect
+                (progn
+                  (gtd-md-nav-mode 1)
+                  (dolist (skip-tok '("CONV=dead0001" "#conv:dead0002"
+                                      "CONVERSATION_ID=dead0003"
+                                      "CONV=cafe0001" "#conv:cafe0002"
+                                      "jetski.corp.google.com/box/host/c/"
+                                      "jetski.corp.google.com/c/"
+                                      "example.com/?CONV=a1b2c3d4"
+                                      "file:///tmp/CONV=dead0004/log"
+                                      "[CONV=a1b2c3d4]"
+                                      "[CONV=b2c3d4e5]"
+                                      "CONV=c3d4e5f6"))
+                    (goto-char (point-min))
+                    (search-forward skip-tok)
+                    (backward-char 2)
+                    (should-not (gtd-md-nav--thing-at-point)))
+                  ;; Post-block resumption works outside fences and literal blocks.
+                  (goto-char (point-min))
+                  (search-forward "CONV=abcd1234")
+                  (backward-char 2)
+                  (let ((res (gtd-md-nav--thing-at-point)))
+                    (should (eq (plist-get res :kind) 'ext))
+                    (should (equal (plist-get res :ext-kind) "conv"))
+                    (should (equal (plist-get res :ref) "conv:abcd1234"))))
+              (kill-buffer (current-buffer))))
+          ;; Also verify Org literal blocks inside gtd.org return nil (no task fallback).
+          (let ((ledger (plist-get fix :ledger)))
+            (with-temp-file ledger
+              (insert "* TODO Literal Block Host\n"
+                      "#+BEGIN_SRC bash\n"
+                      "CONV=dead1111\n"
+                      "#+END_SRC\n"
+                      "#+BEGIN_QUOTE\n"
+                      "#conv:dead2222\n"
+                      "#+END_QUOTE\n"
+                      "#+BEGIN_VERSE\n"
+                      "CONVERSATION_ID=dead3333\n"
+                      "#+END_VERSE\n"
+                      "#+begin_src python\n"
+                      "#+END_QUOTE\n"
+                      "CONV=dead5555\n"
+                      "#+end_src\n"
+                      "- After block CONV=beef4444.\n"))
+            (with-current-buffer (find-file-noselect ledger)
+              (unwind-protect
+                  (progn
+                    (org-mode)
+                    (gtd-md-nav-mode 1)
+                    (dolist (skip-tok '("CONV=dead1111" "#conv:dead2222"
+                                        "CONVERSATION_ID=dead3333"
+                                        "CONV=dead5555"))
+                      (goto-char (point-min))
+                      (search-forward skip-tok)
+                      (backward-char 2)
+                      (should-not (gtd-md-nav--thing-at-point)))
+                    (goto-char (point-min))
+                    (search-forward "CONV=beef4444")
+                    (backward-char 2)
+                    (should (equal (plist-get (gtd-md-nav--thing-at-point) :ref)
+                                   "conv:beef4444")))
+                (kill-buffer (current-buffer))))))
+      (delete-directory tmp t))))
+
+;; Governing: SPEC-0002, REQ-0005, REQ-0007
+;; Checks: docs/openspec/specs/markdown_readability_and_emacs_nav/spec.md#req-0007
+(ert-deftest gtd-md-nav-test-conv-eldoc-and-details-formatting ()
+  "Verify 5-line `conv:' eldoc cards, `*GTD Task Details*' fields, clickable URLs, and errors."
+  (let* ((tmp (make-temp-file "gtd-nav-conv-fmt-" t))
+         (process-environment (cons "AGENTIC_GTD_CONFIG=" process-environment))
+         (gtd-md-nav-user-config-file (expand-file-name "no-user.toml" tmp))
+         (now (float-time))
+         (uuid1 "11111111-2222-3333-4444-555555555555")
+         (uuid2 "22222222-3333-4444-5555-666666666666")
+         (sample-url (format "https://example.org/box/host/c/%s" uuid1)))
+    (test-gtd-md-nav--reset-ext-state)
+    (unwind-protect
+        (let* ((fix (test-gtd-md-nav--write-ext-fixture tmp t))
+               (daily (plist-get fix :daily))
+               (ext-cache (plist-get fix :ext-cache)))
+          (with-temp-file daily
+            (insert "# Daily Plan\n\n"
+                    "- Portable conv CONV=a1b2c3d4\n"
+                    "- URL conv CONV=b2c3d4e5\n"
+                    "- Missing conv CONV=deadbeef\n"
+                    "- Ambiguous conv CONV=cafe1234\n"))
+          (with-temp-file ext-cache
+            (insert
+             (json-encode
+              `((schema_version . 1)
+                (entries
+                 . ((conv:a1b2c3d4
+                     . ((ref . ,(concat "conv:" uuid1))
+                        (kind . "conv")
+                        (url . "")
+                        (title . "Portable Jetski Session")
+                        (status . "NEEDS_YOU")
+                        (turn_state . "YOUR_TURN")
+                        (turn_summary . "Waiting for you: Approve migration?")
+                        (summary_lines
+                         . ["WS: agentic-gtd | Model: gemini-3-pro"
+                            "Steps: 14 | CL: cl/123 | Last: 2m ago"
+                            "Prompt: Run integration checks"
+                            "Overflow line should be clipped"])
+                        (detail_lines
+                         . [,(format "Conversation ID: %s" uuid1)
+                            "Residency: live (port 41234)"
+                            "Role: Primary"
+                            "Workspace: /work/repo"
+                            "Branch: main"
+                            "Model: gemini-3-pro"
+                            "Created: 2026-12-15 10:00Z"
+                            "Modified: 2026-12-16 09:00Z"
+                            "Last Input: 2026-12-16 08:55Z"
+                            "Waiting Prompt: Approve migration?"
+                            "Last Prompt: Run integration checks"
+                            "Last Reply: Ready for approval."
+                            ,(format "Resume Command: jetski-cli --conversation=%s" uuid1)])
+                        (fetched_at_epoch . ,now)
+                        (expires_at_epoch . ,(+ now 30))))
+                    (conv:b2c3d4e5
+                     . ((ref . ,(concat "conv:" uuid2))
+                        (kind . "conv")
+                        (url . ,sample-url)
+                        (title . "URL Jetski Session")
+                        (status . "IDLE")
+                        (turn_state . "DONE")
+                        (turn_summary . "")
+                        (summary_lines
+                         . ["WS: repo | Model: gemini-3-flash"
+                            "Steps: 8 | Last: 5m ago"
+                            "Prompt: Summarize diff"
+                            "Extra line 4"
+                            "Overflow line 5"])
+                        (detail_lines
+                         . [,(format "Conversation ID: %s" uuid2)
+                            ,(format "Web URL: %s" sample-url)
+                            ,(format "URL: %s" sample-url)
+                            ,(format "Resume Command: jetski-cli --conversation=%s" uuid2)])
+                        (fetched_at_epoch . ,now)
+                        (expires_at_epoch . ,(+ now 30))))
+                    (conv:deadbeef
+                     . ((ref . "conv:deadbeef")
+                        (kind . "conv")
+                        (url . "")
+                        (title . "")
+                        (fetched_at_epoch . nil)
+                        (expires_at_epoch . ,(+ now 30))
+                        (permanent_error
+                         . ((kind . "NOT_FOUND")
+                            (reason . "NOT_FOUND")
+                            (message . "Conversation conv:deadbeef not found")))))
+                    (conv:cafe1234
+                     . ((ref . "conv:cafe1234")
+                        (kind . "conv")
+                        (url . "")
+                        (title . "")
+                        (status . "")
+                        (turn_summary . "")
+                        (summary_lines . [])
+                        (detail_lines
+                         . ["Error: Prefix conv:cafe1234 matches 2 conversations: 1111 (Alpha), 2222 (Beta)"
+                            "Candidate: 1111 (Alpha)"
+                            "Candidate: 2222 (Beta)"])
+                        (details
+                         . ((conversation_id . "")
+                            (candidates
+                             . [((conversation_id . "1111") (title . "Alpha"))
+                                ((conversation_id . "2222") (title . "Beta"))])))
+                        (fetched_at_epoch . nil)
+                        (expires_at_epoch . ,(+ now 120))
+                        (stale_error_at_epoch . ,now)
+                        (stale_error
+                         . ((kind . "AMBIGUOUS_REF")
+                            (reason . "AMBIGUOUS_REF")
+                            (message . "Prefix conv:cafe1234 matches 2 conversations: 1111 (Alpha), 2222 (Beta)")))))))))))
+          (with-current-buffer (find-file-noselect daily)
+            (unwind-protect
+                (progn
+                  (gtd-md-nav-mode 1)
+                  ;; 1. Eldoc 5-line card with turn_summary and summary_lines.
+                  (goto-char (point-min))
+                  (search-forward "CONV=a1b2c3d4")
+                  (backward-char 2)
+                  (let ((captured nil))
+                    (cl-letf (((symbol-function 'make-process)
+                               (lambda (&rest _) (error "Should not spawn on fresh cache"))))
+                      (gtd-md-nav-eldoc-fn (lambda (s) (setq captured s))))
+                    (should captured)
+                    (should (string-match-p "Portable Jetski Session" captured))
+                    (should (string-match-p "Waiting for you: Approve migration\\?" captured))
+                    (should-not (string-match-p "Overflow" captured))
+                    (should (<= (length (split-string captured "\n" t)) 5)))
+                  ;; 2. Details buffer for portable conv (no URL line, all 13 labels).
+                  (cl-letf (((symbol-function 'make-process)
+                             (lambda (&rest _) nil)))
+                    (gtd-md-nav-show-details))
+                  (with-current-buffer (get-buffer "*GTD Task Details*")
+                    (let ((txt (buffer-string)))
+                      (dolist (label '("Conversation ID:" "Residency:" "Role:"
+                                       "Workspace:" "Branch:" "Model:"
+                                       "Created:" "Modified:" "Last Input:"
+                                       "Waiting Prompt:" "Last Prompt:"
+                                       "Last Reply:" "Resume Command:"))
+                        (should (string-match-p (regexp-quote label) txt)))
+                      (should-not (string-match-p "^\\(?:Web \\)?URL:" txt))
+                      (goto-char (point-min))
+                      (should-not (next-button (point-min)))))
+                  ;; 3. Eldoc <= 5 lines when turn_summary is empty & details clickable URL without duplicate Web URL:.
+                  (goto-char (point-min))
+                  (search-forward "CONV=b2c3d4e5")
+                  (backward-char 2)
+                  (let ((captured nil))
+                    (gtd-md-nav-eldoc-fn (lambda (s) (setq captured s)))
+                    (should captured)
+                    (should-not (string-match-p "Overflow" captured))
+                    (should (<= (length (split-string captured "\n" t)) 5)))
+                  (cl-letf (((symbol-function 'make-process)
+                             (lambda (&rest _) nil)))
+                    (gtd-md-nav-show-details))
+                  (with-current-buffer (get-buffer "*GTD Task Details*")
+                    (let* ((txt (buffer-string))
+                           (url-lines (cl-remove-if-not
+                                       (lambda (l)
+                                         (string-match-p "^\\(?:Web \\)?URL:" l))
+                                       (split-string txt "\n" t)))
+                           (browsed nil))
+                      (should (= (length url-lines) 1))
+                      (should (string= (car url-lines) (concat "URL: " sample-url)))
+                      (should-not (string-match-p "Web URL:" txt))
+                      (goto-char (point-min))
+                      (search-forward sample-url)
+                      (goto-char (match-beginning 0))
+                      (should (button-at (point)))
+                      (cl-letf (((symbol-function 'browse-url)
+                                 (lambda (u &rest _) (setq browsed u))))
+                        (push-button))
+                      (should (equal browsed sample-url))))
+                  ;; 4. NOT_FOUND in eldoc and *GTD Task Details*.
+                  (goto-char (point-min))
+                  (search-forward "CONV=deadbeef")
+                  (backward-char 2)
+                  (let ((captured nil))
+                    (gtd-md-nav-eldoc-fn (lambda (s) (setq captured s)))
+                    (should (string-match-p "\\[ERR NOT_FOUND\\] conv:deadbeef" captured)))
+                  (cl-letf (((symbol-function 'make-process)
+                             (lambda (&rest _) nil)))
+                    (gtd-md-nav-show-details))
+                  (with-current-buffer (get-buffer "*GTD Task Details*")
+                    (should (string-match-p "\\[ERR NOT_FOUND\\] conv:deadbeef"
+                                            (buffer-string))))
+                  ;; 5. AMBIGUOUS_REF in eldoc (backed off & expired) and *GTD Task Details*.
+                  (goto-char (point-min))
+                  (search-forward "CONV=cafe1234")
+                  (backward-char 2)
+                  (let ((captured nil))
+                    (gtd-md-nav-eldoc-fn (lambda (s) (setq captured s)))
+                    (should (string-match-p "\\[ERR AMBIGUOUS_REF\\] conv:cafe1234" captured))
+                    (should (string-match-p "1111 (Alpha)" captured))
+                    (should-not (string-match-p "\\[CONV\\] conv:cafe1234" captured)))
+                  (cl-letf (((symbol-function 'make-process)
+                             (lambda (&rest _) nil)))
+                    (gtd-md-nav-show-details))
+                  (with-current-buffer (get-buffer "*GTD Task Details*")
+                    (let ((txt (buffer-string)))
+                      (should (string-match-p "\\[ERR AMBIGUOUS_REF\\] conv:cafe1234" txt))
+                      (should (string-match-p "Error: Prefix conv:cafe1234" txt))
+                      (should (string-match-p "Candidate: 1111 (Alpha)" txt))
+                      (should-not (string-match-p "\\[CONV\\] conv:cafe1234" txt))))
+                  ;; 6. Expired AMBIGUOUS_REF backoff returns Loading..., not [stale, refreshing...].
+                  (let ((captured nil))
+                    (cl-letf (((symbol-function 'float-time)
+                               (lambda () (+ now 200)))
+                              ((symbol-function 'make-process)
+                               (lambda (&rest _) nil)))
+                      (gtd-md-nav-eldoc-fn (lambda (s) (setq captured s))))
+                    (should (equal captured "Loading conv:cafe1234..."))
+                    (should-not (string-match-p "\\[stale, refreshing\\.\\.\\.\\]" captured))))
+              (when (buffer-live-p (get-buffer "*GTD Task Details*"))
+                (kill-buffer "*GTD Task Details*"))
+              (kill-buffer (current-buffer)))))
+      (delete-directory tmp t))))
+
+;; Governing: SPEC-0002, REQ-0005, REQ-0007
+;; Verifies: docs/openspec/specs/markdown_readability_and_emacs_nav/spec.md#req-0005 EmacsNav.follow_at_point/requires[1]
+;; Verifies: docs/openspec/specs/markdown_readability_and_emacs_nav/spec.md#req-0005 EmacsNav.follow_at_point/provides[1]
+;; Verifies: docs/openspec/specs/markdown_readability_and_emacs_nav/spec.md#req-0005 EmacsNav.follow_at_point/provides[2]
+;; Verifies: docs/openspec/specs/markdown_readability_and_emacs_nav/spec.md#req-0005 EmacsNav.follow_at_point/provides[3]
+;; Checks: docs/openspec/specs/markdown_readability_and_emacs_nav/spec.md#req-0007
+(ert-deftest gtd-md-nav-test-conv-open-at-point-async-and-fallback ()
+  "Verify provider discovery, async `--open' flags, `no_tmux' kill-ring, and single-dispatch fallback."
+  (let* ((tmp (make-temp-file "gtd-nav-conv-open-" t))
+         (process-environment (cons "AGENTIC_GTD_CONFIG=" process-environment))
+         (gtd-md-nav-user-config-file (expand-file-name "no-user.toml" tmp)))
+    (test-gtd-md-nav--reset-ext-state)
+    (unwind-protect
+        (let* ((fix (test-gtd-md-nav--write-ext-fixture tmp t))
+               (daily (plist-get fix :daily))
+               (ledger (plist-get fix :ledger))
+               (scripts-dir (expand-file-name "scripts" tmp))
+               (bin-dir (expand-file-name "bin" tmp))
+               (scripts-py (expand-file-name "gtd_jetski_ext_provider.py" scripts-dir))
+               (bin-py (expand-file-name "gtd_jetski_ext_provider.py" bin-dir))
+               (uuid1 "11111111-2222-3333-4444-555555555555"))
+          ;; 1. Verify workspace command discovery precedence.
+          (make-directory scripts-dir t)
+          (make-directory bin-dir t)
+          (let ((gtd-md-nav-conv-open-command "/custom/jetski-open"))
+            (should (equal (gtd-md-nav--conv-open-command-for-workspace tmp)
+                           '("/custom/jetski-open"))))
+          (let ((gtd-md-nav-conv-open-command nil))
+            (cl-letf (((symbol-function 'executable-find)
+                       (lambda (cmd)
+                         (when (string= cmd "gtd-jetski-ext-provider")
+                           "/usr/local/bin/gtd-jetski-ext-provider"))))
+              (should (equal (gtd-md-nav--conv-open-command-for-workspace tmp)
+                             '("/usr/local/bin/gtd-jetski-ext-provider"))))
+            (with-temp-file bin-py (insert "# bin\n"))
+            (should (equal (gtd-md-nav--conv-open-command-for-workspace tmp)
+                           (list "python3" "-P" (expand-file-name bin-py))))
+            (with-temp-file scripts-py (insert "# scripts\n"))
+            (should (equal (gtd-md-nav--conv-open-command-for-workspace tmp)
+                           (list "python3" "-P" (expand-file-name scripts-py)))))
+          ;; Verify C-c C-o binding in gtd-md-nav-mode-map.
+          (should (eq (lookup-key gtd-md-nav-mode-map (kbd "C-c C-o"))
+                      #'gtd-md-nav-follow-at-point))
+          ;; 2. Async make-process flags + focused/popup/no_tmux/error sentinel behavior.
+          (with-temp-file daily
+            (insert "# Daily Plan\n\n"
+                    "- Open conv CONV=a1b2c3d4\n"
+                    (format "- Wrapped conv link [CONV=a1b2c3d4](https://jetski.corp.google.com/box/h/c/%s)\n"
+                            uuid1)
+                    "- Task link [L2](gtd.org#L2)\n"))
+          (with-current-buffer (find-file-noselect daily)
+            (unwind-protect
+                (progn
+                  (setq major-mode 'markdown-mode)
+                  (gtd-md-nav-mode 1)
+                  (goto-char (point-min))
+                  (search-forward "CONV=a1b2c3d4")
+                  (backward-char 2)
+                  (let ((gtd-md-nav-conv-open-command nil)
+                        (gtd-md-nav-tmux-popup-width "80%")
+                        (gtd-md-nav-tmux-popup-height "75%")
+                        (gtd-md-nav-jetski-cli-program "custom-jetski-cli")
+                        (captured-cmd nil)
+                        (captured-sentinel nil)
+                        (captured-buf nil)
+                        (captured-err-buf nil)
+                        (fake-proc 'mock-proc)
+                        (messages nil)
+                        (browsed nil))
+                    (cl-letf (((symbol-function 'frame-parameter)
+                               (lambda (_f param)
+                                 (when (eq param 'tty) "/dev/pts/42")))
+                              ((symbol-function 'make-process)
+                               (lambda (&rest plist)
+                                 (setq captured-cmd (plist-get plist :command)
+                                       captured-sentinel (plist-get plist :sentinel)
+                                       captured-buf (plist-get plist :buffer)
+                                       captured-err-buf (plist-get plist :stderr))
+                                 fake-proc))
+                              ((symbol-function 'process-status)
+                               (lambda (_p) 'exit))
+                              ((symbol-function 'process-exit-status)
+                               (lambda (_p) 0))
+                              ((symbol-function 'browse-url)
+                               (lambda (u &rest _) (push u browsed)))
+                              ((symbol-function 'message)
+                               (lambda (fmt &rest args)
+                                 (push (apply #'format fmt args) messages))))
+                      (gtd-md-nav-follow-at-point)
+                      (should (bufferp captured-err-buf))
+                      (should (string-prefix-p " *gtd-md-nav-conv-open-stderr*"
+                                               (buffer-name captured-err-buf)))
+                      (should (equal captured-cmd
+                                     (list "python3" "-P" (expand-file-name scripts-py)
+                                           "--open" "a1b2c3d4"
+                                           "--client-tty" "/dev/pts/42"
+                                           "--default-dir" (directory-file-name (expand-file-name tmp))
+                                           "--popup-width" "80%"
+                                           "--popup-height" "75%"
+                                           "--jetski-cli" "custom-jetski-cli"
+                                           "--json")))
+                      ;; Sentinel: focused status.
+                      (with-current-buffer captured-buf
+                        (erase-buffer)
+                        (insert (json-encode `((ok . t) (status . "focused")
+                                               (conversation_id . ,uuid1)
+                                               (session_name . "work")
+                                               (pane_id . "%12")
+                                               (resume_command . ,(format "custom-jetski-cli --conversation=%s" uuid1))
+                                               (message . "Focused pane %12 in work")))))
+                      (funcall captured-sentinel fake-proc "finished\n")
+                      (should-not (buffer-live-p captured-buf))
+                      (should-not (buffer-live-p captured-err-buf))
+                      (should (cl-some (lambda (m) (string-match-p "Focused pane %12 in work" m))
+                                       messages))
+                      (should-not browsed))
+                    ;; Sentinel: no_tmux on empty tty copies resume_command via kill-new, zero browse-url.
+                    (setq messages nil browsed nil)
+                    (let ((kill-ring nil)
+                          (resume (format "custom-jetski-cli --conversation=%s" uuid1)))
+                      (cl-letf (((symbol-function 'frame-parameter)
+                                 (lambda (_f _p) nil))
+                                ((symbol-function 'make-process)
+                                 (lambda (&rest plist)
+                                   (setq captured-cmd (plist-get plist :command)
+                                         captured-sentinel (plist-get plist :sentinel)
+                                         captured-buf (plist-get plist :buffer)
+                                         captured-err-buf (plist-get plist :stderr))
+                                   fake-proc))
+                                ((symbol-function 'process-status)
+                                 (lambda (_p) 'exit))
+                                ((symbol-function 'process-exit-status)
+                                 (lambda (_p) 0))
+                                ((symbol-function 'browse-url)
+                                 (lambda (u &rest _) (push u browsed)))
+                                ((symbol-function 'message)
+                                 (lambda (fmt &rest args)
+                                   (push (apply #'format fmt args) messages))))
+                        (gtd-md-nav-follow-at-point)
+                        (should (equal (nth (1+ (cl-position "--client-tty" captured-cmd :test #'equal))
+                                            captured-cmd)
+                                       ""))
+                        (with-current-buffer captured-buf
+                          (erase-buffer)
+                          (insert (json-encode `((ok . t) (status . "no_tmux")
+                                                 (conversation_id . ,uuid1)
+                                                 (session_name . "")
+                                                 (pane_id . "")
+                                                 (resume_command . ,resume)
+                                                 (message . ,(format "Outside tmux; run: %s" resume))))))
+                        (funcall captured-sentinel fake-proc "finished\n")
+                        (should-not (buffer-live-p captured-buf))
+                        (should-not (buffer-live-p captured-err-buf))
+                        (should (equal (car kill-ring) resume))
+                        (should (cl-some (lambda (m) (string-match-p (regexp-quote resume) m))
+                                         messages))
+                        (should-not browsed)))
+                    ;; Sentinel: popup and error/ambiguous/not_found statuses.
+                    (dolist (case `(("popup" t "Opened popup on /dev/pts/42")
+                                    ("not_found" nil "Conversation a1b2c3d4 not found")
+                                    ("ambiguous" nil "Prefix a1b2c3d4 matches 2 conversations")))
+                      (setq messages nil browsed nil)
+                      (let ((kill-ring nil))
+                        (cl-letf (((symbol-function 'make-process)
+                                   (lambda (&rest plist)
+                                     (setq captured-sentinel (plist-get plist :sentinel)
+                                           captured-buf (plist-get plist :buffer)
+                                           captured-err-buf (plist-get plist :stderr))
+                                     fake-proc))
+                                  ((symbol-function 'process-status)
+                                   (lambda (_p) 'exit))
+                                  ((symbol-function 'process-exit-status)
+                                   (lambda (_p) 0))
+                                  ((symbol-function 'browse-url)
+                                   (lambda (u &rest _) (push u browsed)))
+                                  ((symbol-function 'message)
+                                   (lambda (fmt &rest args)
+                                     (push (apply #'format fmt args) messages))))
+                          (gtd-md-nav-follow-at-point)
+                          (with-current-buffer captured-buf
+                            (erase-buffer)
+                            (insert (json-encode `((ok . ,(if (nth 1 case) t :false))
+                                                   (status . ,(nth 0 case))
+                                                   (conversation_id . "")
+                                                   (session_name . "")
+                                                   (pane_id . "")
+                                                   (resume_command . "")
+                                                   (message . ,(nth 2 case))))))
+                          (funcall captured-sentinel fake-proc "finished\n")
+                          (should-not (buffer-live-p captured-buf))
+                          (should-not (buffer-live-p captured-err-buf))
+                          (should (cl-some (lambda (m) (string-match-p (regexp-quote (nth 2 case)) m))
+                                           messages))
+                          (should-not kill-ring)
+                          (should-not browsed))))
+                    ;; Non-zero exit with stderr content -> includes first stderr line and cleans up stderr buffer.
+                    (setq messages nil browsed nil)
+                    (cl-letf (((symbol-function 'make-process)
+                               (lambda (&rest plist)
+                                 (setq captured-sentinel (plist-get plist :sentinel)
+                                       captured-buf (plist-get plist :buffer)
+                                       captured-err-buf (plist-get plist :stderr))
+                                 fake-proc))
+                              ((symbol-function 'process-status)
+                               (lambda (_p) 'exit))
+                              ((symbol-function 'process-exit-status)
+                               (lambda (_p) 2))
+                              ((symbol-function 'message)
+                               (lambda (fmt &rest args)
+                                 (push (apply #'format fmt args) messages))))
+                      (gtd-md-nav-follow-at-point)
+                      (should (buffer-live-p captured-err-buf))
+                      (with-current-buffer captured-err-buf
+                        (erase-buffer)
+                        (insert "Traceback: provider crashed cleanly\nsecond stderr line\n"))
+                      (funcall captured-sentinel fake-proc "exited abnormally with code 2\n")
+                      (should-not (buffer-live-p captured-buf))
+                      (should-not (buffer-live-p captured-err-buf))
+                      (should (cl-some (lambda (m)
+                                         (and (string-match-p "exit 2" m)
+                                              (string-match-p "Traceback: provider crashed cleanly" m)))
+                                       messages))))
+                  ;; 2b. Tilde expansion in --default-dir when root is nil and default-directory is "~/gtd/".
+                  (with-temp-buffer
+                    (let ((default-directory "~/gtd/")
+                          (gtd-md-nav-conv-open-command "/custom/jetski-open")
+                          (captured-cmd nil))
+                      (cl-letf (((symbol-function 'make-process)
+                                 (lambda (&rest plist)
+                                   (setq captured-cmd (plist-get plist :command))
+                                   (when (buffer-live-p (plist-get plist :buffer))
+                                     (kill-buffer (plist-get plist :buffer)))
+                                   (when (buffer-live-p (plist-get plist :stderr))
+                                     (kill-buffer (plist-get plist :stderr)))
+                                   'mock-proc)))
+                        (gtd-md-nav--open-conv-async
+                         (list :kind 'ext :ext-kind "conv" :ref "conv:a1b2c3d4" :root nil))
+                        (let ((ddir (nth (1+ (cl-position "--default-dir" captured-cmd :test #'equal))
+                                         captured-cmd)))
+                          (should (equal ddir (directory-file-name (expand-file-name "~/gtd/"))))
+                          (should-not (string-prefix-p "~/" ddir))))))
+                  ;; 3. Markdown off-conv C-c C-o delegates once on both [L2] and wrapped HTTP link.
+                  (goto-char (point-min))
+                  (search-forward "Wrapped conv link [CONV=a1b2c3d4]")
+                  (backward-char 4)
+                  (let ((md-calls nil)
+                        (spawn-count 0))
+                    (cl-letf (((symbol-function 'markdown-follow-thing-at-point)
+                               (lambda (arg) (push arg md-calls)))
+                              ((symbol-function 'make-process)
+                               (lambda (&rest _) (cl-incf spawn-count) nil)))
+                      (gtd-md-nav-follow-at-point nil)
+                      (should (equal md-calls '(nil)))
+                      (should (= spawn-count 0))))
+                  (goto-char (point-min))
+                  (search-forward "[L2](gtd.org#L2)")
+                  (backward-char 4)
+                  (let ((md-calls nil)
+                        (spawn-count 0))
+                    (cl-letf (((symbol-function 'markdown-follow-thing-at-point)
+                               (lambda (arg) (push arg md-calls)))
+                              ((symbol-function 'make-process)
+                               (lambda (&rest _) (cl-incf spawn-count) nil)))
+                      (gtd-md-nav-follow-at-point '(4))
+                      (should (equal md-calls '((4))))
+                      (should (= spawn-count 0)))))
+              (kill-buffer (current-buffer))))
+          ;; 4. Org off-conv C-c C-o suppresses gtd-md-nav-org-open-at-point and delegates once!
+          (with-temp-file ledger
+            (insert "* Projects :WORK:\n"
+                    "** TODO Track item\n"
+                    "   - Link: [[https://example.org][Example]]\n"
+                    "   - Conv: CONV=a1b2c3d4\n"))
+          (with-current-buffer (find-file-noselect ledger)
+            (unwind-protect
+                (progn
+                  (org-mode)
+                  (gtd-md-nav-mode 1)
+                  (should (memq #'gtd-md-nav-org-open-at-point org-open-at-point-functions))
+                  ;; Off-conv: org-open-at-point called once with arg, hook suppressed inside call.
+                  (goto-char (point-min))
+                  (search-forward "Example")
+                  (backward-char 2)
+                  (let ((org-calls nil)
+                        (hook-present-during-call 'unset)
+                        (spawn-count 0))
+                    (cl-letf (((symbol-function 'org-open-at-point)
+                               (lambda (&optional arg)
+                                 (setq hook-present-during-call
+                                       (memq #'gtd-md-nav-org-open-at-point
+                                             org-open-at-point-functions))
+                                 (push arg org-calls)))
+                              ((symbol-function 'make-process)
+                               (lambda (&rest _) (cl-incf spawn-count) nil)))
+                      (gtd-md-nav-follow-at-point '(4))
+                      (should (equal org-calls '((4))))
+                      (should-not hook-present-during-call)
+                      (should (= spawn-count 0))
+                      ;; Hook restored outside let!
+                      (should (memq #'gtd-md-nav-org-open-at-point org-open-at-point-functions))
+                      ;; Direct org-open-at-point-functions hook returns nil off-conv.
+                      (should-not (gtd-md-nav-org-open-at-point))))
+                  ;; Direct org-open-at-point-functions hook triggers --open and returns t on conv.
+                  (goto-char (point-min))
+                  (search-forward "CONV=a1b2c3d4")
+                  (backward-char 2)
+                  (let ((spawn-count 0))
+                    (cl-letf (((symbol-function 'make-process)
+                               (lambda (&rest plist)
+                                 (let ((b (plist-get plist :buffer))
+                                       (eb (plist-get plist :stderr)))
+                                   (when (buffer-live-p b) (kill-buffer b))
+                                   (when (buffer-live-p eb) (kill-buffer eb)))
+                                 (cl-incf spawn-count)
+                                 'mock-proc)))
+                      (should (eq (gtd-md-nav-org-open-at-point) t))
+                      (should (= spawn-count 1)))))
+              (kill-buffer (current-buffer)))))
+      (delete-directory tmp t))))
+
+;; Governing: SPEC-0002, REQ-0005
+;; Verifies: docs/openspec/specs/markdown_readability_and_emacs_nav/spec.md#req-0005 EmacsNav.follow_at_point/requires[1] negative
+(ert-deftest gtd-md-nav-test-follow-at-point-inactive-mode-guard ()
+  "Verify `gtd-md-nav-follow-at-point' skips `--open' and delegates once when mode is nil."
+  (let* ((tmp (make-temp-file "gtd-nav-conv-inactive-" t))
+         (process-environment (cons "AGENTIC_GTD_CONFIG=" process-environment))
+         (gtd-md-nav-user-config-file (expand-file-name "no-user.toml" tmp)))
+    (test-gtd-md-nav--reset-ext-state)
+    (unwind-protect
+        (let* ((fix (test-gtd-md-nav--write-ext-fixture tmp t))
+               (daily (plist-get fix :daily))
+               (ledger (plist-get fix :ledger))
+               (gtd-md-nav-conv-open-command "/custom/jetski-open"))
+          (with-temp-file daily
+            (insert "# Daily Plan\n\n- Check CONV=802b4efb\n"))
+          (with-current-buffer (find-file-noselect daily)
+            (unwind-protect
+                (progn
+                  (setq major-mode 'markdown-mode)
+                  (gtd-md-nav-mode -1)
+                  (should-not gtd-md-nav-mode)
+                  (goto-char (point-min))
+                  (search-forward "CONV=802b4efb")
+                  (backward-char 2)
+                  (let ((md-calls nil)
+                        (spawn-count 0))
+                    (cl-letf (((symbol-function 'markdown-follow-thing-at-point)
+                               (lambda (arg) (push arg md-calls)))
+                              ((symbol-function 'make-process)
+                               (lambda (&rest plist)
+                                 (let ((b (plist-get plist :buffer))
+                                       (eb (plist-get plist :stderr)))
+                                   (when (buffer-live-p b) (kill-buffer b))
+                                   (when (buffer-live-p eb) (kill-buffer eb)))
+                                 (cl-incf spawn-count)
+                                 'mock-proc)))
+                      (gtd-md-nav-follow-at-point '(4))
+                      (should (= spawn-count 0))
+                      (should (equal md-calls '((4)))))))
+              (kill-buffer (current-buffer))))
+          (with-temp-file ledger
+            (insert "* Projects :WORK:\n** TODO Item\n   - Check CONV=802b4efb\n"))
+          (with-current-buffer (find-file-noselect ledger)
+            (unwind-protect
+                (progn
+                  (org-mode)
+                  (gtd-md-nav-mode -1)
+                  (should-not gtd-md-nav-mode)
+                  (goto-char (point-min))
+                  (search-forward "CONV=802b4efb")
+                  (backward-char 2)
+                  (let ((org-calls nil)
+                        (spawn-count 0))
+                    (cl-letf (((symbol-function 'org-open-at-point)
+                               (lambda (&optional arg) (push arg org-calls)))
+                              ((symbol-function 'make-process)
+                               (lambda (&rest plist)
+                                 (let ((b (plist-get plist :buffer))
+                                       (eb (plist-get plist :stderr)))
+                                   (when (buffer-live-p b) (kill-buffer b))
+                                   (when (buffer-live-p eb) (kill-buffer eb)))
+                                 (cl-incf spawn-count)
+                                 'mock-proc)))
+                      (gtd-md-nav-follow-at-point nil)
+                      (should (= spawn-count 0))
+                      (should (equal org-calls '(nil))))))
+              (kill-buffer (current-buffer)))))
       (delete-directory tmp t))))
 
 (provide 'test-gtd-md-nav)
