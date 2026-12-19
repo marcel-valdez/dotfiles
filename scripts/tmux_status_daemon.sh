@@ -187,6 +187,43 @@ echo $$ > "${PIDFILE}"
 CONSECUTIVE_FAILURES=0
 server_alias="$("${TMUX_CMD[@]}" show-option -gqv @server_alias 2>/dev/null || true)"
 
+# Strip tmux #[...] style tags using pure bash (Bash 3.2 compatible).
+strip_tmux_styles() {
+  local text="$1"
+  local prefix suffix
+  while [[ "${text}" == *'#['*']'* ]]; do
+    prefix="${text%%'#['*}"
+    suffix="${text#*'#['}"
+    suffix="${suffix#*']'}"
+    text="${prefix}${suffix}"
+  done
+  printf '%s' "${text}"
+}
+
+# Re-skin powerline mem/cpu/load segments with dark muted RGB pills and matching
+# arrow colors (no SGR dim, which Kitty applies only to fg and not bg).
+dim_mem_cpu_segment() {
+  local raw="$1"
+  local arrow=""
+  if [[ "${raw}" != *"${arrow}"*"${arrow}"*"${arrow}"*"${arrow}"* ]]; then
+    local plain
+    plain="$(strip_tmux_styles "${raw}")"
+    printf '#[fg=#686e7a,bg=#121210]%s' "${plain}"
+    return
+  fi
+  local rest="${raw#*"${arrow}"}"
+  local mem_part="${rest%%"${arrow}"*}"
+  rest="${rest#*"${arrow}"}"
+  local cpu_part="${rest%%"${arrow}"*}"
+  rest="${rest#*"${arrow}"}"
+  local load_part="${rest%%"${arrow}"*}"
+  mem_part="$(strip_tmux_styles "${mem_part}")"
+  cpu_part="$(strip_tmux_styles "${cpu_part}")"
+  load_part="$(strip_tmux_styles "${load_part}")"
+  printf '#[bg=#121210] #[fg=#303226]%s#[fg=#868a78,bg=#303226]%s#[fg=#1d2230,bg=#303226]%s#[fg=#7a8296,bg=#1d2230]%s#[fg=#282936,bg=#1d2230]%s#[fg=#7e8094,bg=#282936]%s#[fg=#121210,bg=#282936]%s' \
+    "${arrow}" "${mem_part}" "${arrow}" "${cpu_part}" "${arrow}" "${load_part}" "${arrow}"
+}
+
 while true; do
   # 1. Start the interval timer in the background instantly
   sleep "${INTERVAL_SECS}" &
@@ -233,7 +270,11 @@ while true; do
   fi
 
   # 7. PUSH the constructed string directly into tmux status
-  NEW_STATUS='#{?#{>:#{@notify_urgent},0},#[nobold#,fg=red#,bg=default]#[fg=white#,bg=red#,bold] 🚨 #{@notify_urgent}#{?#{>:#{@notify_unread},#{@notify_urgent}}, 🔔 #{@notify_unread},} #[default#,bg=red],#{?#{>:#{@notify_unread},0},#[nobold#,fg=yellow#,bg=default]#[fg=black#,bg=yellow#,bold] 🔔 #{@notify_unread} #[default#,bg=yellow],}}'"#[default,reverse]📡 ${ping_val} ms#[default]${mem_cpu}#[default]#[reverse,bold] ${server_alias} #[default,bold] ${pac_date} #[reverse,bold] ${time_val}"
+  mem_cpu_dim="$(dim_mem_cpu_segment "${mem_cpu}")"
+  notify_prefix='#{?#{>:#{@notify_urgent},0},#[nobold#,fg=red#,bg=default]#[fg=white#,bg=red#,bold] 🚨 #{@notify_urgent}#{?#{>:#{@notify_unread},#{@notify_urgent}}, 🔔 #{@notify_unread},} #[default#,bg=red],#{?#{>:#{@notify_unread},0},#[nobold#,fg=yellow#,bg=default]#[fg=black#,bg=yellow#,bold] 🔔 #{@notify_unread} #[default#,bg=yellow],}}'
+  focused_body="#[default,reverse]📡 ${ping_val} ms#[default]${mem_cpu}#[default]#[reverse,bold] ${server_alias} #[default,bold] ${pac_date} #[reverse,bold] ${time_val}"
+  unfocused_body="#[fg=#24272e]#[fg=#7c828e,bg=#24272e]📡 ${ping_val} ms#[fg=#121210,bg=#24272e]#[fg=#686e7a,bg=#121210]${mem_cpu_dim}#[fg=#24272e,bg=#121210]#[fg=#7c828e,bg=#24272e] ${server_alias} #[fg=#121210,bg=#24272e]#[fg=#686e7a,bg=#121210] ${pac_date} #[fg=#24272e,bg=#121210]#[fg=#7c828e,bg=#24272e] ${time_val}"
+  NEW_STATUS="${notify_prefix}"'#{?#{m:*focused*,#{client_flags}},'"${focused_body//,/#,},${unfocused_body//,/#,}"'}'
   if "${TMUX_CMD[@]}" set -g status-right "${NEW_STATUS}" 2>/dev/null; then
     CONSECUTIVE_FAILURES=0
   else
