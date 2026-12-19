@@ -152,6 +152,59 @@ file are eligible for `gtd-md-nav-mode' when opted in via TOML config."
           (file-name-as-directory (expand-file-name dir)))))))
 
 ;; Governing: SPEC-0002, REQ-0002, REQ-0005
+(defun gtd-md-nav--strip-toml-comment (raw-line)
+  "Strip trailing `#' comments outside single- or double-quoted strings."
+  (let ((len (length raw-line))
+        (i 0)
+        (in-single nil)
+        (in-double nil)
+        (escaped nil)
+        (cut nil))
+    (while (and (< i len) (not cut))
+      (let ((ch (aref raw-line i)))
+        (cond
+         (in-single
+          (when (eq ch ?') (setq in-single nil)))
+         (in-double
+          (cond
+           (escaped (setq escaped nil))
+           ((eq ch ?\\) (setq escaped t))
+           ((eq ch ?\") (setq in-double nil))))
+         (t
+          (cond
+           ((eq ch ?') (setq in-single t))
+           ((eq ch ?\") (setq in-double t))
+           ((eq ch ?#) (setq cut i))))))
+      (setq i (1+ i)))
+    (string-trim (if cut (substring raw-line 0 cut) raw-line))))
+
+(defun gtd-md-nav--parse-toml-string (val)
+  "Parse a single- or double-quoted TOML string VAL, or return nil."
+  (let ((len (length val)))
+    (cond
+     ((and (>= len 2) (eq (aref val 0) ?') (eq (aref val (1- len)) ?'))
+      (substring val 1 (1- len)))
+     ((and (>= len 2) (eq (aref val 0) ?\") (eq (aref val (1- len)) ?\"))
+      (let ((inner (substring val 1 (1- len)))
+            (i 0)
+            (chars nil))
+        (while (< i (length inner))
+          (let ((ch (aref inner i)))
+            (if (and (eq ch ?\\) (< (1+ i) (length inner)))
+                (let ((nxt (aref inner (1+ i))))
+                  (push (pcase nxt
+                          (?\\ ?\\)
+                          (?\" ?\")
+                          (?n ?\n)
+                          (?t ?\t)
+                          (_ nxt))
+                        chars)
+                  (setq i (+ i 2)))
+              (push ch chars)
+              (setq i (1+ i)))))
+        (concat (nreverse chars))))
+     (t nil))))
+
 (defun gtd-md-nav--parse-toml-file (path)
   "Parse `[task_index]', `[emacs]', and `[external_refs]' keys from PATH.
 Returns a plist with task index, Emacs, and external_refs settings."
@@ -162,22 +215,36 @@ Returns a plist with task index, Emacs, and external_refs settings."
         (ledger-filename gtd-md-nav-ledger-filename)
         (ext-enabled nil)
         (ext-cache-path gtd-md-nav-ext-cache-relpath)
-        (ext-ttl-seconds 3600)
+        (ext-ttl-seconds 900)
         (ext-error-backoff-seconds 120)
-        (ext-debounce-seconds 10))
+        (ext-debounce-seconds 10)
+        (ext-providers nil))
     (with-temp-buffer
       (insert-file-contents path)
       (goto-char (point-min))
       (while (not (eobp))
         (let* ((raw-line (buffer-substring-no-properties
                           (line-beginning-position) (line-end-position)))
-               ;; Strip inline comments outside quoted strings (simple TOML).
-               (line (string-trim
-                      (replace-regexp-in-string
-                       "\\(?:^\\|[ \t]\\)#.*$" "" raw-line))))
+               (line (gtd-md-nav--strip-toml-comment raw-line)))
           (cond
            ((string-match "^\\[\\([A-Za-z0-9_.-]+\\)\\]$" line)
-            (setq section (match-string 1 line)))
+            (setq section (match-string 1 line))
+            (when (let ((case-fold-search nil))
+                    (string-match
+                     "^external_refs\\.providers\\.\\([a-z][a-z0-9_-]*\\)$"
+                     section))
+              (let ((pname (match-string 1 section)))
+                (unless (assoc pname ext-providers)
+                  (push (cons pname
+                              (list :name pname
+                                    :enabled t
+                                    :emacs-regex nil
+                                    :kind nil
+                                    :ref-group 0
+                                    :ref-prefix ""
+                                    :needs-parent-context nil
+                                    :ttl-seconds nil))
+                        ext-providers)))))
            ((string-match
              "^\\([A-Za-z0-9_-]+\\)[ \t]*=[ \t]*\\(.+\\)$" line)
             (let ((key (match-string 1 line))
@@ -187,20 +254,22 @@ Returns a plist with task index, Emacs, and external_refs settings."
                 (setq emacs-enabled (equal val "true")))
                ((and (equal section "emacs") (equal key "eldoc_multiline"))
                 (setq eldoc-multiline (equal val "true")))
-               ((and (equal section "task_index") (equal key "path")
-                     (string-match "^\"\\([^\"]+\\)\"$" val))
-                (setq index-path (match-string 1 val)))
+               ((and (equal section "task_index") (equal key "path"))
+                (let ((s (gtd-md-nav--parse-toml-string val)))
+                  (when (and s (not (string-empty-p s)))
+                    (setq index-path s))))
                ((and (equal section "task_index")
-                     (equal key "ledger_filename")
-                     (string-match "^\"\\([^\"]+\\)\"$" val))
-                (setq ledger-filename (match-string 1 val)))
+                     (equal key "ledger_filename"))
+                (let ((s (gtd-md-nav--parse-toml-string val)))
+                  (when (and s (not (string-empty-p s)))
+                    (setq ledger-filename s))))
                ((and (equal section "external_refs") (equal key "enabled"))
                 (setq ext-enabled (equal val "true")))
                ((and (equal section "external_refs")
-                     (equal key "cache_path")
-                     (or (string-match "^\"\\([^\"]+\\)\"$" val)
-                         (string-match "^'\\([^']+\\)'$" val)))
-                (setq ext-cache-path (match-string 1 val)))
+                     (equal key "cache_path"))
+                (let ((s (gtd-md-nav--parse-toml-string val)))
+                  (when (and s (not (string-empty-p s)))
+                    (setq ext-cache-path s))))
                ((and (equal section "external_refs")
                      (equal key "ttl_seconds")
                      (string-match "^[0-9]+$" val))
@@ -216,7 +285,44 @@ Returns a plist with task index, Emacs, and external_refs settings."
                ((and (equal section "external_refs")
                      (equal key "debounce_seconds")
                      (string-match "^[0-9]+$" val))
-                (setq ext-debounce-seconds (string-to-number val))))))))
+                (setq ext-debounce-seconds (string-to-number val)))
+               ((and section
+                     (string-prefix-p "external_refs.providers." section))
+                (let* ((pname (substring section
+                                         (length "external_refs.providers.")))
+                       (cell (assoc pname ext-providers))
+                       (plist (cdr cell)))
+                  (when cell
+                    (cond
+                     ((equal key "enabled")
+                      (setq plist (plist-put plist :enabled
+                                             (equal val "true"))))
+                     ((equal key "emacs_regex")
+                      (let ((s (gtd-md-nav--parse-toml-string val)))
+                        (when (and s (not (string-empty-p s)))
+                          (setq plist (plist-put plist :emacs-regex s)))))
+                     ((equal key "kind")
+                      (let ((s (gtd-md-nav--parse-toml-string val)))
+                        (when (and s (not (string-empty-p s)))
+                          (setq plist (plist-put plist :kind s)))))
+                     ((equal key "ref_prefix")
+                      (let ((s (gtd-md-nav--parse-toml-string val)))
+                        (when s
+                          (setq plist (plist-put plist :ref-prefix
+                                                 (string-trim s))))))
+                     ((and (equal key "ref_group")
+                           (string-match "^[0-9]+$" val))
+                      (setq plist (plist-put plist :ref-group
+                                             (string-to-number val))))
+                     ((equal key "needs_parent_context")
+                      (setq plist (plist-put plist :needs-parent-context
+                                             (equal val "true"))))
+                     ((and (equal key "ttl_seconds")
+                           (string-match "^[0-9]+$" val))
+                      (let ((n (string-to-number val)))
+                        (when (>= n 1)
+                          (setq plist (plist-put plist :ttl-seconds n))))))
+                    (setcdr cell plist)))))))))
         (forward-line 1)))
     (list :emacs-enabled emacs-enabled
           :eldoc-multiline eldoc-multiline
@@ -226,7 +332,8 @@ Returns a plist with task index, Emacs, and external_refs settings."
           :ext-cache-path ext-cache-path
           :ext-ttl-seconds ext-ttl-seconds
           :ext-error-backoff-seconds ext-error-backoff-seconds
-          :ext-debounce-seconds ext-debounce-seconds)))
+          :ext-debounce-seconds ext-debounce-seconds
+          :ext-providers (nreverse (mapcar #'cdr ext-providers)))))
 
 (defun gtd-md-nav--resolve-config (root)
   "Resolve TOML config for GTD workspace ROOT using strict precedence."
@@ -253,9 +360,10 @@ Returns a plist with task index, Emacs, and external_refs settings."
             :ledger-filename gtd-md-nav-ledger-filename
             :ext-enabled nil
             :ext-cache-path gtd-md-nav-ext-cache-relpath
-            :ext-ttl-seconds 3600
+            :ext-ttl-seconds 900
             :ext-error-backoff-seconds 120
-            :ext-debounce-seconds 10))))
+            :ext-debounce-seconds 10
+            :ext-providers nil))))
 
 ;; Governing: SPEC-0002, REQ-0002, REQ-0005
 (defun gtd-md-nav-opted-in-p (&optional file-path)
@@ -729,13 +837,17 @@ Checks the current line first, then prefers non-LOGBOOK lines in the block."
 
 ;; Governing: SPEC-0002, REQ-0005, REQ-0007
 (defun gtd-md-nav--enrich-ext-ref (ext-plist root index ledger-p)
-  "Attach `:root' and resolve `:parent-id' for EXT-PLIST when `doco.*'."
+  "Attach `:root' and resolve `:parent-id' for EXT-PLIST when `doco.*'.
+Returns nil for orphaned parent-dependent refs whose `:parent-id' cannot be
+resolved."
   (when ext-plist
     (let* ((norm-root (file-name-as-directory (expand-file-name root)))
            (ref (plist-get ext-plist :ref))
            (kind (plist-get ext-plist :ext-kind))
+           (needs-parent (or (equal kind "doco")
+                             (plist-get ext-plist :needs-parent-context)))
            (parent-id (plist-get ext-plist :parent-id)))
-      (when (and (equal kind "doco") (not parent-id))
+      (when (and needs-parent (not parent-id))
         (let ((dp (and index (gethash "doco_parents" index))))
           (when (hash-table-p dp)
             (let ((cand (gethash ref dp)))
@@ -745,12 +857,13 @@ Checks the current line first, then prefers non-LOGBOOK lines in the block."
                 (setq parent-id cand)))))
         (when (and (not parent-id) ledger-p)
           (setq parent-id (gtd-md-nav--scan-org-block-doc-id))))
-      (list :kind 'ext
-            :ext-kind kind
-            :ref ref
-            :parent-id parent-id
-            :url (plist-get ext-plist :url)
-            :root norm-root))))
+      (unless (and needs-parent (not parent-id))
+        (list :kind 'ext
+              :ext-kind kind
+              :ref ref
+              :parent-id parent-id
+              :url (plist-get ext-plist :url)
+              :root norm-root)))))
 
 (defun gtd-md-nav--resolve-md-task-ref (ref root index)
   "Resolve Markdown task REF plist against INDEX in ROOT, or return nil."
@@ -912,7 +1025,7 @@ character- and length-matched Markdown fences, and Org `:PROPERTIES:' drawers."
            spans))
 
 ;; Governing: SPEC-0002, REQ-0005, REQ-0007
-(defun gtd-md-nav--line-span-ext-or-task (line col root index ledger-name ledger-p ext-enabled &optional skip-body-conv)
+(defun gtd-md-nav--line-span-ext-or-task (line col root index ledger-name ledger-p ext-enabled &optional skip-body-conv ext-providers)
   "Inspect LINE at COL for Org links, Markdown links, URLs, and external tokens.
 Returns a cons `(HANDLED . RESULT)' where HANDLED is non-nil when point sits
 inside a link or URL span whose precedence suppresses bare `L<N>' fallback.
@@ -1003,7 +1116,9 @@ When SKIP-BODY-CONV is non-nil, omits body `conv:' extraction (used inside
                             (gtd-md-nav--enrich-ext-ref
                              (list :kind 'ext :ext-kind "doco"
                                    :ref tok :parent-id nil :url nil)
-                             root index ledger-p))))
+                             root index ledger-p))
+                      (unless result
+                        (setq handled 'suppress))))
                 (setq pos tend)))))
         (let ((pos 0))
           (while (and (not handled)
@@ -1077,7 +1192,52 @@ When SKIP-BODY-CONV is non-nil, omits body `conv:' extraction (used inside
                                      :ref (concat "conv:" conv-id)
                                      :parent-id nil :url nil)
                                root index ledger-p))))
-                  (setq pos raw-tend))))))))
+                  (setq pos raw-tend)))))))
+        ;; 5. Enabled custom `[external_refs.providers.<name>]' regexes.
+        (when (and (not handled) ext-enabled ext-providers)
+          (dolist (prov ext-providers)
+            (let ((penabled (plist-get prov :enabled))
+                  (pre (plist-get prov :emacs-regex))
+                  (pkind (plist-get prov :kind))
+                  (pgroup (or (plist-get prov :ref-group) 0))
+                  (pprefix (or (plist-get prov :ref-prefix) ""))
+                  (pneeds (plist-get prov :needs-parent-context)))
+              (when (and (not handled) penabled pre pkind)
+                (let ((pos 0)
+                      (line-len (length line)))
+                  (while (and (not handled)
+                              (<= pos line-len)
+                              (condition-case nil
+                                  (let ((case-fold-search nil))
+                                    (string-match pre line pos))
+                                (invalid-regexp nil)))
+                    (let* ((tstart (match-beginning pgroup))
+                           (tend (match-end pgroup))
+                           (raw-tok (and tstart tend
+                                         (match-string pgroup line)))
+                           (tok (and raw-tok (string-trim raw-tok)))
+                           (m-end (or (match-end 0) (1+ pos))))
+                      (if (and tok (not (string-empty-p tok))
+                               (not (gtd-md-nav--overlaps-spans-p
+                                     tstart tend excluded-spans))
+                               (<= tstart col) (<= col tend))
+                          (let ((canon (if (and (not (string-empty-p pprefix))
+                                                (not (string-prefix-p pprefix tok)))
+                                           (concat pprefix tok)
+                                         tok)))
+                            (setq handled t)
+                            (setq result
+                                  (gtd-md-nav--enrich-ext-ref
+                                   (list :kind 'ext
+                                         :ext-kind pkind
+                                         :ref canon
+                                         :parent-id nil
+                                         :url nil
+                                         :needs-parent-context pneeds)
+                                   root index ledger-p))
+                            (unless result
+                              (setq handled 'suppress)))
+                        (setq pos (if (> m-end pos) m-end (1+ pos))))))))))))
     (cons handled result)))
 
 ;; Governing: SPEC-0002, REQ-0005, REQ-0007
@@ -1107,11 +1267,13 @@ tokens are never shadowed by bare `L<N>'."
                                     line col root index ledger-p 'known-true)))
                  (span (unless drawer-conv
                          (gtd-md-nav--line-span-ext-or-task
-                          line col root index ledger-name ledger-p ext-enabled in-props)))
+                          line col root index ledger-name ledger-p ext-enabled
+                          in-props (plist-get cfg :ext-providers))))
                  (handled (or drawer-conv (car span)))
                  (res (or drawer-conv (cdr span))))
             (cond
              (res res)
+             ((eq handled 'suppress) nil)
              ((and handled (not ledger-p)) nil)
              (ledger-p
               (let ((task (gtd-md-nav--org-task-at-point index)))
@@ -1309,10 +1471,30 @@ moved heading."
             count (1+ count)))
     (nreverse out)))
 
+(defun gtd-md-nav--strip-legacy-ext-title-prefix (title canonical-ref)
+  "Strip redundant leading `[ref | ...]' or `[Doc | ...]' prefix from TITLE."
+  (if (and (stringp title)
+           (let ((case-fold-search nil))
+             (string-match "^\\[\\([^]\n]+\\)\\][ \t]+\\(.+\\)$" title)))
+      (let ((inner (match-string 1 title))
+            (rest (match-string 2 title)))
+        (if (or (and (stringp canonical-ref)
+                     (not (string-empty-p canonical-ref))
+                     (or (string= inner canonical-ref)
+                         (string-prefix-p (concat canonical-ref " |") inner)))
+                (let ((case-fold-search t))
+                  (string-match-p
+                   "^\\(?:Doc\\|Slides\\|Sheet\\|Drive\\) |" inner)))
+            rest
+          title))
+    title))
+
 (defun gtd-md-nav--format-ext-summary-lines (entry canonical-ref ext-kind &optional stale-suffix)
   "Build concise summary lines for external cache ENTRY."
   (let* ((status (gethash "status" entry))
-         (title (gethash "title" entry))
+         (raw-title (gethash "title" entry))
+         (title (gtd-md-nav--strip-legacy-ext-title-prefix
+                 raw-title canonical-ref))
          (turn-state (gethash "turn_state" entry))
          (turn-sum (gethash "turn_summary" entry))
          (sum-lines (gethash "summary_lines" entry))
@@ -1858,10 +2040,14 @@ post-completion debounce (`debounce_seconds'). Returns process or nil."
   'gtd-md-nav)
 
 (cl-defmethod xref-backend-identifier-at-point ((_backend (eql gtd-md-nav)))
-  "Return the stable `org_id' of the GTD task reference at point, or nil."
-  (let ((task (gtd-md-nav--resolve-task-at-point)))
-    (when task
-      (gethash "org_id" task))))
+  "Return stable `org_id' or `ext:<ref>' identifier at point, or nil."
+  (let ((thing (gtd-md-nav--thing-at-point)))
+    (pcase (plist-get thing :kind)
+      ('task (gethash "org_id" (plist-get thing :task)))
+      ('ext (let ((ref (plist-get thing :ref)))
+              (when (and (stringp ref) (not (string-empty-p ref)))
+                (concat "ext:" ref))))
+      (_ nil))))
 
 (cl-defmethod xref-backend-identifier-completion-table ((_backend (eql gtd-md-nav)))
   "Return completion candidates of all indexed `org_id's."
@@ -1888,12 +2074,13 @@ post-completion debounce (`debounce_seconds'). Returns process or nil."
 ;; Governing: SPEC-0002, REQ-0005
 (cl-defmethod xref-backend-definitions ((_backend (eql gtd-md-nav)) org-id)
   "Return definition `xref-item' list for ORG-ID in the GTD ledger."
-  (let* ((root (gtd-md-nav--find-root))
-         (index (and root (gtd-md-nav--load-index root)))
-         (tasks (and index (gethash "tasks" index)))
-         (task (and (hash-table-p tasks) (gethash org-id tasks))))
-    (when task
-      (list (gtd-md-nav--make-ledger-xref root task "DEF")))))
+  (unless (and (stringp org-id) (string-prefix-p "ext:" org-id))
+    (let* ((root (gtd-md-nav--find-root))
+           (index (and root (gtd-md-nav--load-index root)))
+           (tasks (and index (gethash "tasks" index)))
+           (task (and (hash-table-p tasks) (gethash org-id tasks))))
+      (when task
+        (list (gtd-md-nav--make-ledger-xref root task "DEF"))))))
 
 ;; Governing: SPEC-0002, REQ-0005
 (cl-defmethod xref-backend-references ((_backend (eql gtd-md-nav)) org-id)
@@ -1901,33 +2088,50 @@ post-completion debounce (`debounce_seconds'). Returns process or nil."
   (let* ((root (gtd-md-nav--find-root))
          (index (and root (gtd-md-nav--load-index root)))
          (tasks (and index (gethash "tasks" index)))
-         (task (and (hash-table-p tasks) (gethash org-id tasks)))
          (items nil))
-    (when task
-      ;; 1. Definition in gtd.org
-      (push (gtd-md-nav--make-ledger-xref root task "TASK") items)
-      ;; 2. Parent heading in gtd.org
-      (let* ((parent-id (gethash "parent_id" task))
-             (parent (and parent-id (gethash parent-id tasks))))
-        (when parent
-          (push (gtd-md-nav--make-ledger-xref root parent "PARENT") items)))
-      ;; 3. Child subtasks in gtd.org
-      (dolist (child-id (gethash "children_ids" task))
-        (let ((child (gethash child-id tasks)))
-          (when child
-            (push (gtd-md-nav--make-ledger-xref root child "CHILD") items))))
-      ;; 4. Schedule & review-plan Markdown mentions
-      (let* ((all-mentions (gethash "doc_mentions" index))
-             (mentions (and (hash-table-p all-mentions)
-                            (gethash org-id all-mentions))))
-        (dolist (m mentions)
-          (let* ((doc (gethash "doc" m))
-                 (line (or (gethash "line" m) 1))
-                 (text (or (gethash "text" m) ""))
-                 (full-path (expand-file-name doc root)))
-            (push (xref-make (format "MENTION %s" text)
-                             (xref-make-file-location full-path line 0))
-                  items)))))
+    (if (and (stringp org-id) (string-prefix-p "ext:" org-id))
+        (let* ((ext-ref (substring org-id 4))
+               (all-ext (and index (gethash "external_ref_mentions" index)))
+               (rec (and (hash-table-p all-ext) (gethash ext-ref all-ext))))
+          (when (hash-table-p rec)
+            (dolist (tid (gethash "tasks" rec))
+              (let ((trec (and (hash-table-p tasks) (gethash tid tasks))))
+                (when trec
+                  (push (gtd-md-nav--make-ledger-xref root trec "TASK") items))))
+            (dolist (m (gethash "doc_mentions" rec))
+              (let* ((doc (gethash "doc" m))
+                     (line (or (gethash "line" m) 1))
+                     (text (or (gethash "text" m) ""))
+                     (full-path (expand-file-name doc root)))
+                (push (xref-make (format "MENTION %s" text)
+                                 (xref-make-file-location full-path line 0))
+                      items)))))
+      (let ((task (and (hash-table-p tasks) (gethash org-id tasks))))
+        (when task
+          ;; 1. Definition in gtd.org
+          (push (gtd-md-nav--make-ledger-xref root task "TASK") items)
+          ;; 2. Parent heading in gtd.org
+          (let* ((parent-id (gethash "parent_id" task))
+                 (parent (and parent-id (gethash parent-id tasks))))
+            (when parent
+              (push (gtd-md-nav--make-ledger-xref root parent "PARENT") items)))
+          ;; 3. Child subtasks in gtd.org
+          (dolist (child-id (gethash "children_ids" task))
+            (let ((child (gethash child-id tasks)))
+              (when child
+                (push (gtd-md-nav--make-ledger-xref root child "CHILD") items))))
+          ;; 4. Schedule & review-plan Markdown mentions
+          (let* ((all-mentions (gethash "doc_mentions" index))
+                 (mentions (and (hash-table-p all-mentions)
+                                (gethash org-id all-mentions))))
+            (dolist (m mentions)
+              (let* ((doc (gethash "doc" m))
+                     (line (or (gethash "line" m) 1))
+                     (text (or (gethash "text" m) ""))
+                     (full-path (expand-file-name doc root)))
+                (push (xref-make (format "MENTION %s" text)
+                                 (xref-make-file-location full-path line 0))
+                      items)))))))
     (nreverse items)))
 
 ;;; Async Conversation Navigation (`C-c C-o`)

@@ -311,7 +311,14 @@
                . [((doc . "DAILY_SCHEDULE.md")
                    (line . 3)
                    (text . "1. Refactor API Router ([L2](gtd.org#L2))"))])))
-          (doco_parents . ((doco.abc . "1ParentDocId")))))))
+          (doco_parents . ((doco.abc . "1ParentDocId")))
+          (external_ref_mentions
+           . ((cl/123
+               . ((tasks . ["refactor-api-router"])
+                  (doc_mentions
+                   . [((doc . "DAILY_SCHEDULE.md")
+                       (line . 9)
+                       (text . "- Bare doco.abc and bare cl/123 and bare b/456"))])))))))))
     (with-temp-file mock-cli
       (insert "#!/usr/bin/env python3\n"
               "import argparse, json, os, sys, time\n"
@@ -694,11 +701,24 @@
                   (goto-char (point-min))
                   (search-forward "[L5 cleanup]")
                   (goto-char (+ (match-beginning 0) 2))
-                  (should-not (xref-backend-identifier-at-point 'gtd-md-nav))
+                  (let ((ext-id (xref-backend-identifier-at-point 'gtd-md-nav)))
+                    (should (equal ext-id "ext:cl/123"))
+                    (should-not (xref-backend-definitions 'gtd-md-nav ext-id))
+                    (let ((ext-refs (xref-backend-references 'gtd-md-nav ext-id)))
+                      (should (= (length ext-refs) 2))
+                      (should (cl-some (lambda (it)
+                                         (string-match-p "^TASK \\[DOING\\]"
+                                                         (xref-item-summary it)))
+                                       ext-refs))
+                      (should (cl-some (lambda (it)
+                                         (string-match-p "^MENTION "
+                                                         (xref-item-summary it)))
+                                       ext-refs))))
                   (goto-char (point-min))
                   (search-forward "Bare doco.abc")
                   (backward-char 2)
-                  (should-not (xref-backend-identifier-at-point 'gtd-md-nav))
+                  (should (equal (xref-backend-identifier-at-point 'gtd-md-nav)
+                                 "ext:doco.abc"))
                   (goto-char (point-min))
                   (search-forward "[L2](gtd.org#L2)")
                   (backward-char 4)
@@ -712,7 +732,8 @@
                   (goto-char (point-min))
                   (search-forward "cl/123")
                   (backward-char 2)
-                  (should-not (xref-backend-identifier-at-point 'gtd-md-nav)))
+                  (should (equal (xref-backend-identifier-at-point 'gtd-md-nav)
+                                 "ext:cl/123")))
               (kill-buffer (current-buffer)))))
       (delete-directory tmp t))))
 
@@ -2177,6 +2198,119 @@
                       (should (equal org-calls '(nil))))))
               (kill-buffer (current-buffer)))))
       (delete-directory tmp t))))
+
+;; Governing: SPEC-0002, REQ-0002, REQ-0005, REQ-0007
+(ert-deftest test-gtd-md-nav-default-ttl-900-and-custom-provider-toml ()
+  "Verify default `:ext-ttl-seconds' is 900 and custom providers parse and match."
+  (let* ((tmp (make-temp-file "gtd-nav-prov-" t))
+         (process-environment (cons "AGENTIC_GTD_CONFIG=" process-environment))
+         (gtd-md-nav-user-config-file (expand-file-name "no-user.toml" tmp)))
+    (test-gtd-md-nav--reset-ext-state)
+    (unwind-protect
+        (let* ((extra (concat
+                       "\n[external_refs.providers.jira]\n"
+                       "enabled = true\n"
+                       "command = [\"python3\", \"jira.py\"]\n"
+                       "regex = '\\\\b(PROJ-[0-9]+)\\\\b'\n"
+                       "emacs_regex = '\\<\\(PROJ-[0-9]+\\)\\>'\n"
+                       "kind = \"jira\"\n"
+                       "ref_group = 1\n"
+                       "ref_prefix = \"jira:\"\n"
+                       "ttl_seconds = 300\n"))
+               (fix (test-gtd-md-nav--write-ext-fixture tmp t extra))
+               (cfg (gtd-md-nav--parse-toml-file (expand-file-name "config.toml" tmp)))
+               (provs (plist-get cfg :ext-providers))
+               (jira (car provs))
+               (note (expand-file-name "JIRA.md" tmp)))
+          (should (= (plist-get cfg :ext-ttl-seconds) 900))
+          (should (= (length provs) 1))
+          (should (equal (plist-get jira :name) "jira"))
+          (should (equal (plist-get jira :kind) "jira"))
+          (should (equal (plist-get jira :ref-prefix) "jira:"))
+          (should (= (plist-get jira :ref-group) 1))
+          (should (equal (plist-get jira :emacs-regex) "\\<\\(PROJ-[0-9]+\\)\\>"))
+          (with-temp-file note (insert "- Track PROJ-42 today\n"))
+          (with-current-buffer (find-file-noselect note)
+            (unwind-protect
+                (progn
+                  (gtd-md-nav-mode 1)
+                  (goto-char (point-min))
+                  (search-forward "PROJ-42")
+                  (backward-char 2)
+                  (let ((thing (gtd-md-nav--thing-at-point)))
+                    (should (eq (plist-get thing :kind) 'ext))
+                    (should (equal (plist-get thing :ext-kind) "jira"))
+                    (should (equal (plist-get thing :ref) "jira:PROJ-42"))))
+              (kill-buffer (current-buffer)))))
+      (delete-directory tmp t))))
+
+;; Governing: SPEC-0002, REQ-0005
+(ert-deftest test-gtd-md-nav-orphaned-doco-silent-nil-and-no-spawn ()
+  "Verify orphaned bare `doco.*' returns nil and spawns zero subprocesses."
+  (let* ((tmp (make-temp-file "gtd-nav-orphan-" t))
+         (process-environment (cons "AGENTIC_GTD_CONFIG=" process-environment))
+         (gtd-md-nav-user-config-file (expand-file-name "no-user.toml" tmp)))
+    (test-gtd-md-nav--reset-ext-state)
+    (unwind-protect
+        (let* ((fix (test-gtd-md-nav--write-ext-fixture tmp t))
+               (note (expand-file-name "ORPHAN.md" tmp))
+               (spawn-count 0))
+          (with-temp-file note (insert "- Unpaired doco.orphan999 here\n"))
+          (with-temp-file (plist-get fix :ledger)
+            (insert "* TODO Plain task\n  - Orphan doco.orphan888\n"))
+          (cl-letf (((symbol-function 'make-process)
+                     (lambda (&rest _) (cl-incf spawn-count) nil)))
+            (with-current-buffer (find-file-noselect note)
+              (unwind-protect
+                  (progn
+                    (gtd-md-nav-mode 1)
+                    (goto-char (point-min))
+                    (search-forward "doco.orphan999")
+                    (backward-char 2)
+                    (should-not (gtd-md-nav--thing-at-point))
+                    (let ((captured 'unset))
+                      (gtd-md-nav-eldoc-fn (lambda (s) (setq captured s)))
+                      (should (eq captured 'unset))))
+                (kill-buffer (current-buffer))))
+            (with-current-buffer (find-file-noselect (plist-get fix :ledger))
+              (unwind-protect
+                  (progn
+                    (gtd-md-nav-mode 1)
+                    (goto-char (point-min))
+                    (search-forward "doco.orphan888")
+                    (backward-char 2)
+                    (should-not (gtd-md-nav--thing-at-point)))
+                (kill-buffer (current-buffer)))))
+          (should (= spawn-count 0)))
+      (delete-directory tmp t))))
+
+;; Governing: SPEC-0002, REQ-0005, REQ-0007
+(ert-deftest test-gtd-md-nav-format-ext-summary-deduplicates-legacy-brackets ()
+  "Verify plain titles and legacy pre-bracketed cache titles render cleanly."
+  (let ((plain (make-hash-table :test 'equal))
+        (legacy-cl (make-hash-table :test 'equal))
+        (legacy-doc (make-hash-table :test 'equal)))
+    (puthash "status" "DOC" plain)
+    (puthash "title" "Q4 Design" plain)
+    (puthash "turn_state" "INFO" plain)
+    (puthash "turn_summary" "" plain)
+    (puthash "summary_lines" '("Owner: alice | Modified: 2d") plain)
+    (should (equal (gtd-md-nav--format-ext-summary-lines plain "gdoc:abc" "doc")
+                   '("[DOC] gdoc:abc: Q4 Design"
+                     "Owner: alice | Modified: 2d")))
+    (puthash "status" "PENDING" legacy-cl)
+    (puthash "title" "[cl/123 | PENDING | Wait: bob 1d] Fix bug" legacy-cl)
+    (puthash "turn_state" "WAITING" legacy-cl)
+    (puthash "turn_summary" "Wait: bob 1d" legacy-cl)
+    (should (equal (gtd-md-nav--format-ext-summary-lines legacy-cl "cl/123" "cl")
+                   '("[PENDING] cl/123: Fix bug"
+                     "Turn (WAITING): Wait: bob 1d")))
+    (puthash "status" "DOC" legacy-doc)
+    (puthash "title" "[Doc | mod 2d] Q4 Design" legacy-doc)
+    (puthash "turn_state" "INFO" legacy-doc)
+    (puthash "turn_summary" "" legacy-doc)
+    (should (equal (gtd-md-nav--format-ext-summary-lines legacy-doc "gdoc:abc" "doc")
+                   '("[DOC] gdoc:abc: Q4 Design")))))
 
 (provide 'test-gtd-md-nav)
 ;;; test-gtd-md-nav.el ends here
